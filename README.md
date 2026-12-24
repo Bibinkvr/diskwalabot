@@ -2,6 +2,78 @@
 
 Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and posts verified results. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
 
+[First launch](#first-launch) · [Features](#features) · [Conversion flow](#conversion-flow) · [Live and historical posts](#live-and-historical-posts) · [Inline dashboard](#inline-dashboard) · [Button paths](#button-paths)
+
+## Features
+
+| Feature | How it works |
+|---|---|
+| Automatic link detection | Finds supported URLs in text, captions, embedded links and URL buttons. Posts without a recognized link are skipped. |
+| Two conversion paths | DiskWala and TeraBox use separate [converter pools](#converter-pools). A mixed post waits for all its links to convert before publishing. |
+| Independent routes | Each source and destination pair has its own queue records, schedule, filters and limits. One source can feed multiple destinations. |
+| Live monitoring and backfill | Scan new posts while importing older posts from a selected ID, an inclusive range or the full history. Pause history independently. |
+| Media and captions | Supports photos, videos, documents and albums. Keep matching caption lines on single forwarded posts, add headers and footers, or remove selected text. [See what gets shared](#what-leaves-the-account). |
+| Scheduled publishing | Prepare conversions ahead of time, then publish at fixed intervals or daily slots. Posting windows can cross midnight. |
+| Quotas and rotation | Set daily conversion and publishing limits per route, share a conversion cap across a source, and rotate among eligible sources and converter bots. |
+| Recovery and duplicate checks | SQLite saves scan positions, converted results and delivery states. Rescanning the same post or album on the same route preserves its delivery record. |
+| Owner controls | Use inline channel pickers, numeric keypads, queue review, connection checks, statistics, [clone profiles](#private-clone-profiles) and [session protection](#session-protection). |
+
+## Conversion flow
+
+The dashboard bot accepts your settings. Your signed-in Telegram user account reads channels, contacts converters and publishes to the destination. Only use channels and content you have permission to share.
+
+```mermaid
+flowchart TD
+    A["Source post or album"] --> B{"New for this route?"}
+    B -->|No| C["Skip duplicate"]
+    B -->|Yes| D{"Supported links?"}
+    D -->|No| E["Ignore post"]
+    D -->|Yes| F["Queue post with route ID"]
+    F --> G{"For each distinct link"}
+    G -->|DiskWala| H["@DW2DW_LinkConverterBot"]
+    G -->|TeraBox| I["@TB2DW_2_LinkConverterBot"]
+    H --> J{"All results matched and valid?"}
+    I --> J
+    J -->|No| K["Retry eligible failures or hold for review"]
+    J -->|Yes| L["Save converted caption and URLs"]
+    L --> M["Check schedule, quota and route status"]
+    M --> N["Publish to the mapped destination"]
+    N --> O{"Delivery confirmed?"}
+    O -->|Yes| P["Mark sent"]
+    O -->|Uncertain| Q["Review before resending"]
+```
+
+**Example.** Route 1 connects Source A to Destination A. Route 2 connects Source B to Destination B. If a post in Source A has one TeraBox link and one DiskWala link, the relay sends each URL to its own converter. It combines the two verified results into one post for Destination A. A missing result holds the post. The relay never substitutes the original link or sends the post to Destination B.
+
+> By default, a single post with one recognized URL goes to the external converter in full, including its media and caption. Set `FORWARD_POST=0` for URL-only requests. Albums and multi-link posts always use URL-only requests.
+
+## Live and historical posts
+
+```mermaid
+flowchart TD
+    A["Enable a route"] --> B["Save the latest source ID"]
+    B --> C["Monitor newer IDs"]
+    B --> D{"Import older posts?"}
+    D -->|Yes| E["Scan selected IDs oldest first"]
+    D -->|No| F["Leave history idle"]
+    C --> G["Live queue"]
+    E --> H["History queue"]
+    G --> I{"Next eligible turn"}
+    H --> I
+    I -->|Live preferred| J["Process a live post"]
+    I -->|After four live attempts or when live is idle| K["Process a history post"]
+    J --> L["Continue through conversion and publishing"]
+    K --> L
+```
+
+### Example for 2,500 older posts
+
+1. Open **Manage routes → Add route**. Choose the source and destination, then select **All history**. For a limited import, choose **Newest only** and use **Old posts → Choose ID range** instead.
+2. Open **Manage routes → your route → Old posts**. The worker reads up to 100 messages per history batch. A continuous run of 2,500 individual messages takes at least 25 history batches. Albums, gaps and unsupported links affect the number of jobs.
+3. Check both percentages. **Scan** measures the message ID range covered. **Published** measures completed deliveries among discovered historical jobs in the range. A 100% scan can still have pending conversions.
+4. Use **Pause history** to let live posts continue. **Resume history** uses the saved position. A worker restart also preserves progress.
+5. Open **All queues → Held** to inspect failures. Confirm whether an uncertain delivery reached its destination before selecting **Retry** or **Skip**.
+
 ## Upgrading from v6 or v7
 
 Stop the old process and back up the complete data directory and .env privately. Pull the updated files and run `python -m pip install -r requirements.txt` inside your existing virtual environment. Start one process in the same directory. The first start adds database fields without resetting history or the live cursor. Tap Start or send any message outside a prompt to reopen the dashboard. Previous queue totals remain available. Daily conversion and publication counters begin at zero after the upgrade. Restore the backup before rolling back to older code.
@@ -97,7 +169,7 @@ The destination receives original supported media with a rebuilt caption, or a t
 
 ## Trial before large imports
 
-Run `python -m unittest -v` for offline tests. Use two empty test destinations and a separate source for each. Send a DiskWala sample to one source and a TeraBox sample to the other. Check both converter chats, mapped destinations, account attribution and file contents. Try an album and restart before enabling history. If Held jobs shows NoVerifiedReply, inspect the converter chat for setup, limits, missing reply threading or a different URL domain. Check the destination before retrying a review job because a disrupted send may have succeeded. No automatic raw fallback is used.
+Run `python -m unittest -v` for offline tests. Use two empty test destinations and a separate source for each. Send a DiskWala sample to one source and a TeraBox sample to the other. Check both converter chats, mapped destinations, account attribution and file contents. Try an album and restart before enabling history. If All queues → Held shows NoVerifiedReply, inspect the converter chat for setup, limits, missing reply threading or a different URL domain. Check the destination before retrying a review job because a disrupted send may have succeeded. No automatic raw fallback is used.
 
 ## Upgrading to the second TeraBox converter
 
