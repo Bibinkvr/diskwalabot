@@ -199,3 +199,90 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.db.execute("SELECT climit FROM routes WHERE id=2").fetchone()[0], 0
         )
+
+    async def test_three_routes_history_and_live_both_converters(self):
+        # Message IDs intentionally repeat across the three source channels.
+        from types import SimpleNamespace
+
+        mapping = {-101: -201, -102: -202, -103: -203}
+        channels = {src: Source(0) for src in mapping}
+        expected = []
+        requests = {}
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO routes(src,dst,cursor,instant_f) VALUES(?,?,0,1)",
+                mapping.items(),
+            )
+
+        for age, first in (("old", 1), ("live", 3)):
+            for route in self.db.execute("SELECT * FROM routes").fetchall():
+                src = route["src"]
+                for i, (domain, bot) in enumerate(
+                    [
+                        ("terasharefile.com/s", "TB2DW_2_LinkConverterBot"),
+                        ("www.diskwala.com/app", "DW2DW_LinkConverterBot"),
+                    ],
+                    first,
+                ):
+                    label = f"{abs(src)}-{age}-{i}"
+                    url = f"https://{domain}/{label}"
+                    output = f"https://www.diskwala.com/app/result-{label}"
+                    channels[src].posts[i] = msg(i, url)
+                    expected.append((mapping[src], output))
+                    requests[url] = (bot, output)
+                await scan(channels[src], self.db, route)
+
+        self.assertEqual(
+            [
+                tuple(x)
+                for x in self.db.execute(
+                    "SELECT route,history,count(*) FROM jobs GROUP BY route,history ORDER BY route,history"
+                )
+            ],
+            [(r, h, 2) for r in range(1, 4) for h in (0, 1)],
+        )
+        replies = {}
+
+        def lookup(target):
+            if target in channels:
+                return entity(abs(target))
+            return SimpleNamespace(bot=True, username=target)
+
+        def forward(bot, post):
+            name, output = requests[post.raw_text]
+            self.assertEqual(bot.username, name)
+            sent = 100 + len(replies)
+            replies[sent] = output
+            return msg(sent)
+
+        async def read(target, **kw):
+            if isinstance(target, int):
+                return await channels[target].get_messages(target, **kw)
+            sent = kw["min_id"]
+            return [
+                msg(sent + 2, OUT, reply=sent - 1),
+                msg(sent + 1, replies[sent], reply=sent),
+            ]
+
+        self.member.get_entity.side_effect = lookup
+        self.member.forward_messages.side_effect = forward
+        self.member.get_messages.side_effect = read
+        self.bot.get_entity.side_effect = lambda dst: entity(abs(dst), True)
+        with (
+            patch("worker.asyncio.sleep", new=AsyncMock()),
+            patch.dict(
+                "os.environ",
+                {
+                    "FORWARD_POST": "1",
+                    "TB_BOTS": "TB2DW_2_LinkConverterBot",
+                    "DW_BOTS": "DW2DW_LinkConverterBot",
+                },
+            ),
+        ):
+            for _ in range(13):
+                await tick(self.member, self.db, self.pub)
+        self.assertCountEqual(
+            [c.args for c in self.bot.send_message.await_args_list], expected
+        )
+        self.assertEqual(self.member.forward_messages.await_count, 12)
+        self.member.send_message.assert_not_awaited()

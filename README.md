@@ -9,20 +9,25 @@ Convert DiskWala and TeraBox links into DiskWala links and publish posts to thei
 
 ## Source to destination flow
 
+| Source | Old and new posts | Converted posts go only to | Default per day |
+|---|---|---|---:|
+| Source A | TeraBox or DiskWala | Destination A | 40 |
+| Source B | TeraBox or DiskWala | Destination B | 40 |
+| Source C | TeraBox or DiskWala | Destination C | 40 |
+
 ```mermaid
 flowchart TD
-    A[Source A] -->|Route 1| Q[User account queues old and new posts]
-    B[Source B] -->|Route 2| Q
-    Q --> L{Link type}
-    L -->|DiskWala| DW["@DW2DW_LinkConverterBot"]
-    L -->|TeraBox| TB["@TB2DW_2_LinkConverterBot"]
-    DW --> V{All links converted and verified?}
-    TB --> V
-    V -->|No| H[Retry or hold for review]
-    V -->|Yes| S[Apply caption and posting schedule]
-    S --> R{Bot publishes by route ID}
-    R -->|Route 1| DA[Destination A]
-    R -->|Route 2| DB[Destination B]
+    A["Old or new source post"] --> B["Save route ID and queue post"]
+    B --> C{"Link type"}
+    C -->|TeraBox| D["@TB2DW_2_LinkConverterBot"]
+    C -->|DiskWala| E["@DW2DW_LinkConverterBot"]
+    D --> F{"All links verified?"}
+    E --> F
+    F -->|No| G["Retry or hold"]
+    F -->|Yes| H["Bot publishes using saved route ID"]
+    H -->|Route A| I["Destination A"]
+    H -->|Route B| J["Destination B"]
+    H -->|Route C| K["Destination C"]
 ```
 
 ## Features
@@ -47,7 +52,7 @@ chmod 600 .env
 2. Start both converter bots and run `python app.py`.
 3. Tap **Connect account → Manage routes → Add route → All history + live**. For existing routes, tap **Manage routes → Scan all sources → Confirm**.
 
-**Daily limit** — Each route defaults to **40 conversions per day**. Two routes can convert 80 posts in total. Use **Manage routes → Select route → Limits → Separate custom limits**. Counters reset at midnight in `Asia/Kolkata` by default. Protected posts are skipped.
+**Daily limit** — Each route defaults to **40 conversions per day**. The three routes above can convert up to 120 posts in total. Use **Manage routes → Select route → Limits → Separate custom limits**. Counters reset at midnight in `Asia/Kolkata` by default. Protected posts are skipped.
 
 **Privacy** — Single-link posts go to external converters in full by default. Set `FORWARD_POST=0` to send only URLs. Keep login codes and passwords out of chat.
 
