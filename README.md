@@ -47,7 +47,7 @@ chmod 600 .env
 2. Start both converter bots and run `python app.py`.
 3. Tap **Connect account → Manage routes → Add route → All history + live**. For existing routes, tap **Manage routes → Scan all sources → Confirm**.
 
-**Daily limit** — Up to 40 successful post conversions across all routes per instance. The queue keeps growing after the limit and resumes converting at midnight in `Asia/Kolkata` by default. Protected posts are skipped.
+**Daily limit** — Each route defaults to **40 conversions per day**. Two routes can convert 80 posts in total. Use **Manage routes → Select route → Limits → Separate custom limits**. Counters reset at midnight in `Asia/Kolkata` by default. Protected posts are skipped.
 
 **Privacy** — Single-link posts go to external converters in full by default. Set `FORWARD_POST=0` to send only URLs. Keep login codes and passwords out of chat.
 

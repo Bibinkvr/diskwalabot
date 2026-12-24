@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from backlog import migrate
-from controls import DAILY_CAP, daily_used, get, inside, local
+from controls import get, inside, local
 
 URL = re.compile(r"""https?://[^\s<>"'\u200b]+""", re.IGNORECASE)
 DOMAINS = {
@@ -144,14 +144,13 @@ def choose(db, now):
           AND (j.history=0 OR r.paused=0))
         SELECT * FROM candidates WHERE
         (payload!='' AND deliver) OR
-        (payload='' AND ? AND (shared=0 OR used<shared) AND (climit=0 OR converted<climit) AND (deliver OR instant_c OR ? OR (? AND (climit>0 OR shared>0))))
+        (payload='' AND (shared=0 OR used<shared) AND (climit=0 OR converted<climit) AND (deliver OR instant_c OR ? OR (? AND (climit>0 OR shared>0))))
         ORDER BY history != ((SELECT value FROM settings WHERE key='burst')>=4),
         src >= (SELECT value FROM settings WHERE key='last'),src DESC, payload='' ,job LIMIT 1""",
         (
             now,
             clock,
             now,
-            daily_used(db, now) < DAILY_CAP,
             get(db, "batch") == 1,
             get(db, "batch") == 2,
         ),

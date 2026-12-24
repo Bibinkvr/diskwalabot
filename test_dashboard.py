@@ -367,7 +367,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             _, rows = await self.reply(text)
             self.assertTrue(any(btn.data == b"routes" for row in rows for btn in row))
         self.assertEqual(
-            (self.r()["enabled"], self.r()["climit"], self.r()["paused"]), (1, 0, 0)
+            (self.r()["enabled"], self.r()["climit"], self.r()["paused"]), (1, 40, 0)
         )
 
     async def test_expired_pad(self):

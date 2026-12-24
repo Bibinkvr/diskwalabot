@@ -7,11 +7,9 @@ from telethon import errors, types
 
 from backlog import failure, initialize, mark_missing, reconcile, rotate
 from controls import (
-    DAILY_CAP,
     can_convert,
     can_send,
     clean,
-    daily_used,
     get,
     names,
     put,
@@ -285,7 +283,7 @@ async def publish(client, db, job, publisher):
                 >= cap
             ):
                 return
-            if not can_convert(current) or daily_used(db) >= DAILY_CAP:
+            if not can_convert(current):
                 return
             data = json.dumps({"urls": list(urls), "body": outputs})
             if not db.execute(
@@ -293,9 +291,6 @@ async def publish(client, db, job, publisher):
                 (data, job["job"]),
             ).rowcount:
                 return
-            db.execute(
-                "UPDATE daily_budget SET used=used+1 WHERE day=?", (current["day"],)
-            )
             db.execute(
                 "UPDATE routes SET converted=converted+1 WHERE id=?", (job["id"],)
             )

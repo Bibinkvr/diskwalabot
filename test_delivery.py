@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 from telethon import types
 
 from app import command
-from controls import daily_used
+from controls import set_limits
 from core import database, ingest
 from delivery import BotAccessRequired, ProtectedSource, Publisher, channel
 from test_backlog import Source
@@ -111,7 +111,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.member.download_media.assert_not_awaited()
         self.bot.send_message.assert_not_awaited()
 
-    async def test_2500_shared_daily_budget(self):
+    async def test_2500_independent_daily_limits(self):
         client = Source(2500)
         pub = AsyncMock()
         with self.db:
@@ -130,10 +130,13 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             patch("worker.convert", return_value=(OUT, msg(2, OUT))) as converter,
             patch("time.time", return_value=now) as clock,
         ):
-            for _ in range(45):
+            for _ in range(85):
                 await tick(client, self.db, pub)
-            self.assertEqual(converter.await_count, 40)
-            self.assertEqual(daily_used(self.db), 40)
+            self.assertEqual(converter.await_count, 80)
+            self.assertEqual(
+                [r[0] for r in self.db.execute("SELECT converted FROM routes")],
+                [40, 40],
+            )
             self.db.close()
             self.db = database(self.path)
             client.posts[2501] = msg(2501)
@@ -143,9 +146,56 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
                 self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 5002
             )
             await tick(client, self.db, pub)
-            self.assertEqual(converter.await_count, 40)
+            self.assertEqual(converter.await_count, 80)
             clock.return_value = now + 86400
             await tick(client, self.db, pub)
-            self.assertEqual(daily_used(self.db), 1)
-            self.assertEqual(converter.await_count, 41)
-            self.assertEqual(pub.send_message.await_count, 41)
+            self.assertEqual(
+                self.db.execute("SELECT sum(converted) FROM routes").fetchone()[0], 1
+            )
+            self.assertEqual(converter.await_count, 81)
+            self.assertEqual(pub.send_message.await_count, 81)
+
+    async def test_same_source_different_route_limits(self):
+        client = Source(10)
+        pub = AsyncMock()
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO routes(src,dst,cursor,instant_f) VALUES(-1,?,0,1)",
+                [(-3,), (-4,)],
+            )
+            set_limits(self.db, 1, 1, 0)
+            set_limits(self.db, 2, 4, 0)
+        for route in self.db.execute("SELECT * FROM routes").fetchall():
+            await scan(client, self.db, route)
+        with patch("worker.convert", return_value=(OUT, msg(2, OUT))):
+            for _ in range(8):
+                await tick(client, self.db, pub)
+        targets = [c.args[0] for c in pub.send_message.await_args_list]
+        self.assertEqual(targets.count(-3), 1)
+        self.assertEqual(targets.count(-4), 4)
+
+    async def test_old_global_limit_upgrade(self):
+        with self.db:
+            self.db.execute("PRAGMA user_version=0")
+            self.db.executemany(
+                "INSERT INTO routes(src,dst,cursor,climit,converted) VALUES(-1,?,1,?,?)",
+                [(-3, 0, 30), (-4, 15, 10)],
+            )
+        self.db.close()
+        self.db = database(self.path)
+        self.assertEqual(
+            [
+                tuple(r)
+                for r in self.db.execute(
+                    "SELECT climit,converted FROM routes ORDER BY id"
+                )
+            ],
+            [(40, 30), (15, 10)],
+        )
+        with self.db:
+            set_limits(self.db, 2, 0, 0)
+        self.db.close()
+        self.db = database(self.path)
+        self.assertEqual(
+            self.db.execute("SELECT climit FROM routes WHERE id=2").fetchone()[0], 0
+        )

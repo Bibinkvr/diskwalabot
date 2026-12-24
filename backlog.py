@@ -2,13 +2,14 @@
 
 import time
 
+from controls import DEFAULT_ROUTE_LIMIT
+
 
 def migrate(db):
     with db:
-        db.execute("CREATE TABLE IF NOT EXISTS daily_budget(day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
         for table, fields in {
             "routes": [
-                "climit INTEGER DEFAULT 0",
+                f"climit INTEGER DEFAULT {DEFAULT_ROUTE_LIMIT}",
                 "flimit INTEGER DEFAULT 0",
                 "day TEXT DEFAULT ''",
                 "hours TEXT DEFAULT ''",
@@ -44,6 +45,12 @@ def migrate(db):
         db.execute(
             "CREATE INDEX IF NOT EXISTS queue ON jobs(route,history,state,retry_at,id)"
         )
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # Previously zero meant the route relied on the shared 40-post ceiling.
+            db.execute(
+                "UPDATE routes SET climit=? WHERE climit=0", (DEFAULT_ROUTE_LIMIT,)
+            )
+            db.execute("PRAGMA user_version=1")
         db.execute("INSERT OR IGNORE INTO settings VALUES('burst',0)")
 
 

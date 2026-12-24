@@ -16,7 +16,7 @@ from backlog import initialize, latest, progress, start
 load_dotenv(Path.cwd() / ".env")
 from account import check_owner, connect_qr
 from clones import Clones
-from controls import get, put
+from controls import DEFAULT_ROUTE_LIMIT, get, put
 from core import URL, database, kind, next_time
 from dashboard import Dashboard
 from delivery import Publisher, channel
@@ -77,8 +77,8 @@ async def command(client, db, cmd, *, bot=None):
         cursor = await latest(client, s)
         with db:
             rid = db.execute(
-                "INSERT INTO routes(src,dst,cursor,initialized) VALUES(?,?,?,1)",
-                (s, d, cursor),
+                "INSERT INTO routes(src,dst,cursor,initialized,climit) VALUES(?,?,?,1,?)",
+                (s, d, cursor, DEFAULT_ROUTE_LIMIT),
             ).lastrowid
             if mode == "all":
                 start(db, rid, 1, cursor)

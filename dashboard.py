@@ -8,7 +8,16 @@ import time
 from telethon import Button
 
 from backlog import latest, progress, start
-from controls import daily_used, get, names, options, put, reset_day, set_limits, window
+from controls import (
+    DEFAULT_ROUTE_LIMIT,
+    get,
+    names,
+    options,
+    put,
+    reset_day,
+    set_limits,
+    window,
+)
 from core import URL, kind, next_time
 from worker import ZONE, pool
 
@@ -202,8 +211,8 @@ class Dashboard:
                 ):
                     raise ValueError()
                 db.execute(
-                    "INSERT OR IGNORE INTO routes(src,dst,cursor,initialized) VALUES(?,?,?,1)",
-                    (src, dst, end),
+                    "INSERT OR IGNORE INTO routes(src,dst,cursor,initialized,climit) VALUES(?,?,?,1,?)",
+                    (src, dst, end, DEFAULT_ROUTE_LIMIT),
                 )
                 rid = db.execute(
                     "SELECT id FROM routes WHERE src=? AND dst=?", (src, dst)
@@ -393,9 +402,12 @@ class Dashboard:
                 "SELECT count(*),sum(enabled),sum(converted),sum(published) FROM routes"
             ).fetchone()
             wait = max(0, int(get(db, "wait_until") - time.time()))
-            text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {daily_used(db)}/40 converted   ·   {f or 0} sent\n{counts(db)}"
-            if daily_used(db) >= 40:
-                text += "\nDaily conversion cap reached. Scanning continues. Resets at local midnight."
+            text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {c or 0} converted   ·   {f or 0} sent\n{counts(db)}"
+            full = db.execute(
+                "SELECT count(*) FROM routes WHERE enabled AND climit>0 AND converted>=climit"
+            ).fetchone()[0]
+            if full:
+                text += f"\nRoutes at conversion limit: {full}. Scanning continues until reset at midnight."
             if get(db, "busy"):
                 text += "\nWorker active"
             if wait:
@@ -632,7 +644,7 @@ class Dashboard:
                 "footer": "Send a footer or - to clear.",
                 "speed": "Send seconds or daily slots such as 09:00,18:30.",
                 "window": "Send HH:MM-HH:MM, including overnight windows, or - for all day.",
-                "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for no extra route limit. The shared 40-post cap remains. Maximum 1000 each.",
+                "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for unlimited. Maximum 1000 each.",
             }
             return self.ask(
                 cmd.replace("custom ", "limits ").replace("begin ", "first "),
@@ -676,15 +688,20 @@ class Dashboard:
                 back,
             )
         if op == "limits":
-            shared = get(db, f"source:{self.route(rid)['src']}") if rid else 0
+            route = self.route(rid) if rid else None
+            shared = get(db, f"source:{route['src']}") if route else 0
+            usage = (
+                f"\nConverted {route['converted']}/{route['climit'] or '∞'} • Sent {route['published']}/{route['flimit'] or '∞'}"
+                if route
+                else "\nSettings apply separately to every existing route."
+            )
             return self.page(
                 ("All existing routes" if not rid else f"Route #{rid}")
-                + " • daily conversion and send limits\nAll routes share a hard cap of 40 successful post conversions per day.",
+                + " • daily limits"
+                + usage
+                + "\nPresets set both limits. Use custom limits to set them separately.",
                 [
-                    [
-                        b(str(x) if x else "No extra cap", f"cap {rid} {x}")
-                        for x in group
-                    ]
+                    [b(str(x) if x else "Unlimited", f"cap {rid} {x}") for x in group]
                     for group in [(5, 10, 15), (20, 40, 0)]
                 ]
                 + [[b("Separate custom limits", f"custom {rid}")]]
@@ -819,7 +836,7 @@ class Dashboard:
             )
         if op == "help":
             return self.page(
-                "Connect account → Manage routes → Add route. Choose All history + live to queue every eligible post. The dashboard bot posts to destinations. Daily cap is 40 across routes.\n\nOld posts controls the history scan. Instant convert prepares posts ahead of the schedule. Instant send bypasses hours and delay but respects quotas.\n\nBulk import accepts one source and destination per line. Check delivery before retrying a review job. Never send Telegram secrets here.",
+                "Connect account → Manage routes → Add route. Choose All history + live to queue every eligible post. The dashboard bot posts to destinations. Each route defaults to 40 conversions per day.\n\nOld posts controls the history scan. Instant convert prepares posts ahead of the schedule. Instant send bypasses hours and delay but respects quotas.\n\nBulk import accepts one source and destination per line. Check delivery before retrying a review job. Never send Telegram secrets here.",
                 [[b("Channel IDs", "chats"), b("Start setup", "source")]],
             )
         if op == "confirm":
