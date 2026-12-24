@@ -1,0 +1,6 @@
+.env
+data/
+*.session*
+.venv/
+__pycache__/
+.ruff_cache/
