@@ -40,6 +40,10 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_local_password(self):
         self.challenge.wait.side_effect = SessionPasswordNeededError(None)
-        self.assertTrue(await connect_qr(self.user, self.dashboard, 10, AsyncMock(return_value="dummy")))
+        self.assertTrue(
+            await connect_qr(
+                self.user, self.dashboard, 10, AsyncMock(return_value="dummy")
+            )
+        )
         self.user.sign_in.assert_awaited_once_with(password="dummy")
         self.assertNotIn("dummy", str(self.dashboard.mock_calls))

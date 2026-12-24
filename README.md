@@ -1,6 +1,54 @@
-# DiskWala Relay
+# DiskWala Relay • v7
 
-One Telegram user account reads allowed channels, contacts the two external converters and publishes through that account. A separate Telegram bot provides the private owner dashboard. No hosted database is needed.
+Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and posts verified results. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
+
+## Upgrading from v6
+
+Stop the old process and back up the complete data directory and .env privately. Pull the updated files and run `python -m pip install -r requirements.txt` inside your existing virtual environment. Start one process in the same directory. The first start adds database fields without resetting history or the live cursor. Use /start for a fresh dashboard. Previous queue totals remain available. Daily conversion and publication counters begin at zero after the upgrade. Restore the backup before rolling back to older code.
+
+## Inline dashboard
+
+| Open | What you can do |
+|---|---|
+| Connect account | Approve a QR, use local login, reconnect, or confirm logout. Pause first if a worker is busy. |
+| Manage routes | Add one source and destination, import pairs, list channel IDs, export pairs, or open a route. |
+| Connections | Check scan errors and cursors. Open a route and choose Check connection to fetch titles and check access. |
+| Statistics | Compare daily conversion and send counts against limits. Reset reporting totals independently of daily usage. |
+| All queues | Browse pending, cached, held and sent jobs. Check the destination before retrying uncertain deliveries. |
+| Convert all now | Prepare eligible pending posts before their posting time. Daily caps still apply. Stop preconversion from the main screen. |
+| Daily limits | Prepare jobs ahead of schedule on routes with a conversion cap. Normal scheduled publishing continues elsewhere. |
+| Bulk limits / Posting time | Apply settings to every existing route. New routes retain the ordinary defaults. |
+| Global config | Manage shared headers, footers, text removal, trusted converter pools and maintenance. |
+| Owner tools | Manage separate clone processes, review connections, or maintain the database. |
+
+Open a route to switch monitoring, preconversion or instant publishing on and off. **Instant send bypasses both posting windows and intervals** while honoring quotas. The Instant interval preset retains a five-second delay. Convert queue now prepares jobs for that route until the pending work drains. A cached post reuses the source media with the saved converted caption. The worker rechecks source URLs before delivery. A changed or missing source is held or retired. Pausing does not recall an outgoing Telegram request.
+
+Time windows accept 24-hour times such as `22:00-06:00`. For exact slots choose Custom interval / slots. Daily limits reset at local midnight in TIMEZONE. Each converted post counts once, including multi-link posts. Shared source caps sum conversion counts across that source’s current routes. A limit of 0 disables the cap. Limits count posts, not external API calls. Converter errors and Telegram flood waits can delay processing. A matched storage-full error pauses the worker until the owner resolves it and taps Reset.
+
+The home, statistics, monitor, progress and queue screens refresh every 30 seconds for up to ten minutes after opening by button. New actions stop that refresh. Input prompts expire after five minutes. Sensitive confirmations expire after 60 seconds. Maintenance requires a paused, idle relay. Clearing pending jobs preserves deduplication records. Resetting the database removes routes, job records, limits and filters, leaving the login and clone profiles intact. A later history scan after a database reset may republish old posts.
+
+### Bulk route input
+
+Send up to 30 rows in one message. The third column is an optional starting message ID. Existing pairs are reused. Supplying a starting ID requests a new history scan.
+
+```text
+@sourceOne @destinationOne
+-1001234567890 -1009876543210 150
+```
+
+Other command shortcuts include `/list_chats`, `/add_filter global text`, `/add_filter 1 text` and `/set_limit 1 100 50`. Removal filters apply to ordinary caption text, preserving URLs. Use a single dash to clear a header or footer.
+
+### Converter pools
+
+Choose Converter bots → provider → Add or Replace. Verify usernames before confirming. Dashboard overrides take precedence over .env until Defaults is selected. The starred bot starts the rotation. Invalid or inaccessible bot names can fall through to the next entry. A timeout uses the retry schedule. Flood waits apply across the entire worker.
+
+### Private clone profiles
+
+From the primary dashboard choose Owner tools → Manage clones → Create profile. Send only a short name. Fill in `data/clones/NAME/.env` privately on the host using a distinct bot token and that instance's owner ID, API ID and API hash. Refresh and tap Start. Each child uses its own account login, queue, limits and working directory. Enabled profiles restart with the primary process. Stop disables automatic startup. Remove archives credentials as .env.disabled and keeps data. Profiles share the same host OS user. Use separate hosts or OS accounts for mutually untrusted operators.
+
+### Session protection
+
+By default existing Telethon session files keep working. To use optional encrypted session storage, generate a private key on the host with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and set SESSION_KEY in the private environment. Stop the worker, move any existing account.session and its sidecars to a protected backup and sign in again. Keep the key separate from data backups. Losing the key prevents reuse of account.enc. This option protects the saved user session only. The queue contains private URLs and captions. Protect the entire data directory. A per-directory process lock prevents concurrent workers.
 
 ## First launch
 
@@ -18,7 +66,7 @@ On Windows PowerShell use `py -3.12 -m venv .venv`, then `.\.venv\Scripts\Activa
 
 1. Set API_ID and API_HASH from https://my.telegram.org/apps, BOT_TOKEN from @BotFather and OWNER_ID to your personal numeric Telegram ID. Keep these local. Set LOGIN_UI=desktop for local Tk input dialogs with OK buttons on Windows or Linux with a graphical display and Tk installed.
 2. In your user account open @DW2DW_LinkConverterBot and @TB2DW_2_LinkConverterBot. Start each and complete any DiskWala account setup they require. Verify the linked account with your own test files.
-3. Run `python app.py`. Open the dashboard bot on a second screen, send /start and press **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. For a single screen, choose Local OTP with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
+3. Run `python app.py`. Open the dashboard bot on a second screen, send /start and press **Connect account** and choose **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. For a single screen, choose Local OTP with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
 4. Use one process per data directory. Keep the process running. The session persists in data/account.session and the queue in data/routes.db. Protect the entire directory like your account password. Revoke the session from Telegram Devices if exposed.
 5. For continuous Linux operation after interactive login, run `pm2 start .venv/bin/python --name diskwala-relay --interpreter none -- app.py` from this directory if PM2 is installed. Stop any foreground instance first.
 

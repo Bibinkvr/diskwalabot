@@ -11,7 +11,8 @@ from core import accepted, choose, database, ingest, kind, links, next_time
 from worker import convert, tick
 
 os.environ.update(API_ID="123", OWNER_ID="1", API_HASH="test")
-from app import command, panel
+from app import command
+from dashboard import counts
 
 TB = "https://1024terabox.com/s/abc"
 DW = "https://diskwala.com/f/123"
@@ -119,7 +120,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         ingest(self.db, 1, [msg(1)], 100)
         await tick(self.client, self.db)
         self.client.send_message.assert_not_awaited()
-        self.assertIn("failed", panel(self.db, True)[0])
+        self.assertIn("retrying", counts(self.db))
         await command(self.client, self.db, "/retry 1")
         self.assertIsNotNone(choose(self.db, 100))
 
@@ -174,7 +175,9 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.side_effect = [dw, tb]
         self.client.send_message.side_effect = [NS(id=11), NS(id=12), NS(id=13)]
         self.client.get_messages.side_effect = [
-            batch, [msg(20, OUT, reply=11)], [msg(21, second, reply=12)]
+            batch,
+            [msg(20, OUT, reply=11)],
+            [msg(21, second, reply=12)],
         ]
         with patch("worker.asyncio.sleep", new=AsyncMock()):
             await tick(self.client, self.db)
@@ -189,7 +192,11 @@ class Relay(unittest.IsolatedAsyncioTestCase):
 
     async def test_terasharefile_photo_reply(self):
         title = "🎬 : 16240\nപുതിയ വീഡിയോ"
-        source = msg(1, title + "\nA : https://terasharefile.com/s/example\nBackup :\nhttps://t.me/+test")
+        source = msg(
+            1,
+            title
+            + "\nA : https://terasharefile.com/s/example\nBackup :\nhttps://t.me/+test",
+        )
         source.media = types.MessageMediaPhoto()
         ingest(self.db, 1, [source], 100)
         url = "https://www.diskwala.com/app/example"
@@ -200,7 +207,8 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.return_value = bot
         self.client.forward_messages.return_value = NS(id=42)
         self.client.get_messages.side_effect = [
-            [source], [msg(46, OUT, reply=41), reply]
+            [source],
+            [msg(46, OUT, reply=41), reply],
         ]
         with patch("worker.asyncio.sleep", new=AsyncMock()):
             await tick(self.client, self.db)
@@ -216,8 +224,16 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         output = "https://www.diskwala.com/app/new456"
         intro = "🎬 Sample Film 2026\n🔊 FILIPINO TAGALOG"
         body = intro + "\n⚡ Fast Streaming via Filenext or Diskwala\nDiskwala\n📥"
-        source = msg(1, body + original + "\nFilenext\nhttps://videonext.in/s/demo\nBackup: @test")
-        reply = msg(12, body + output + "\nFilenext\n🔔 Subscribe for More Updates! 👉 JOIN TELEGRAM\n🛡 Backup:")
+        source = msg(
+            1,
+            body + original + "\nFilenext\nhttps://videonext.in/s/demo\nBackup: @test",
+        )
+        reply = msg(
+            12,
+            body
+            + output
+            + "\nFilenext\n🔔 Subscribe for More Updates! 👉 JOIN TELEGRAM\n🛡 Backup:",
+        )
         source.media = types.MessageMediaPhoto(photo=types.PhotoEmpty(123))
         reply.media = types.MessageMediaPhoto(photo=types.PhotoEmpty(123))
         ingest(self.db, 1, [source], 100)
@@ -233,14 +249,21 @@ class Relay(unittest.IsolatedAsyncioTestCase):
 
     def test_disk_fallback_isolation(self):
         from worker import NoVerifiedReply, select_reply
+
         def photo(i, url, key=1, title="Sample title", reply=None):
             m = msg(i, title + "\n" + url, reply=reply)
             m.media = types.MessageMediaPhoto(photo=types.PhotoEmpty(key))
             return m
+
         source = photo(1, DW)
-        for other in (photo(4, OUT), photo(9, OUT, 2), photo(9, OUT, title="Other title"),
-                      photo(9, OUT, reply=2), photo(9, DW+"?tracking=1")):
+        for other in (
+            photo(4, OUT),
+            photo(9, OUT, 2),
+            photo(9, OUT, title="Other title"),
+            photo(9, OUT, reply=2),
+            photo(9, DW + "?tracking=1"),
+        ):
             self.assertIsNone(select_reply([other], 5, "dw", DW, source))
         self.assertIsNone(select_reply([photo(9, OUT)], 5, "tb", TB, source))
         with self.assertRaises(NoVerifiedReply):
-            select_reply([photo(8, OUT), photo(9, OUT+"2")], 5, "dw", DW, source)
+            select_reply([photo(8, OUT), photo(9, OUT + "2")], 5, "dw", DW, source)

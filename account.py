@@ -1,4 +1,5 @@
 """Private account approval using Telegram's temporary device QR."""
+
 import asyncio
 from contextlib import suppress
 from io import BytesIO
@@ -27,7 +28,9 @@ async def connect_qr(client, dashboard, owner, password_prompt=None):
     try:
         await asyncio.sleep(0)
         message = await dashboard.send_file(
-            owner, picture, silent=True,
+            owner,
+            picture,
+            silent=True,
             caption=(
                 "Approve access to your Telegram account on your Relay host only. "
                 "Scan from Telegram → Settings → Devices → Link Desktop Device. "
@@ -49,7 +52,8 @@ async def connect_qr(client, dashboard, owner, password_prompt=None):
         if password_prompt is None:
             return False
         await dashboard.send_message(
-            owner, "Enter your two-step password on the Relay host only. Never send it here."
+            owner,
+            "Enter your two-step password on the Relay host only. Never send it here.",
         )
         await client.sign_in(password=await password_prompt())
     await check_owner(client, owner, fresh=True)

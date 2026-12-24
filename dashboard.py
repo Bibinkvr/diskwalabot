@@ -1,0 +1,847 @@
+"""Private Telegram navigation. Callback data contains IDs and actions only."""
+
+import json
+import re
+import secrets
+import time
+
+from telethon import Button
+
+from backlog import latest, progress, start
+from controls import get, names, options, put, reset_day, set_limits, window
+from core import URL, kind, next_time
+from worker import ZONE, pool
+
+
+def b(label, action):
+    return Button.inline(label, action)
+
+
+def nav(page, total, action, size=6):
+    row = []
+    if page:
+        row.append(b("‹ Previous", f"{action} {page - 1}"))
+    row.append(
+        b(f"{page + 1}/{max(1, (total + size - 1) // size)} ↻", f"{action} {page}")
+    )
+    if (page + 1) * size < total:
+        row.append(b("Next ›", f"{action} {page + 1}"))
+    return row
+
+
+def route_name(r):
+    return f"#{r['id']}  {str(r['src_title'] or r['src'])[:18]} → {str(r['dst_title'] or r['dst'])[:18]}"
+
+
+def counts(db, rid=0):
+    return (
+        " · ".join(
+            f"{s} {n}"
+            for s, n in db.execute(
+                """SELECT CASE WHEN state='ready' AND payload!='' THEN 'converted'
+        WHEN state='failed' AND retry_at>0 THEN 'retrying' ELSE state END label,count(*) FROM jobs
+        WHERE ?=0 OR route=? GROUP BY label ORDER BY label""",
+                (rid, rid),
+            )
+        )
+        or "No jobs"
+    )
+
+
+class Dashboard:
+    def __init__(self, db, user, command, channel, clones=None):
+        self.db, self.user, self.command, self.channel, self.clones = (
+            db,
+            user,
+            command,
+            channel,
+            clones,
+        )
+        self.pending = None
+        self.confirm = None
+
+    def route(self, rid):
+        r = self.db.execute("SELECT * FROM routes WHERE id=?", (rid,)).fetchone()
+        if not r:
+            raise ValueError("Route missing")
+        return r
+
+    def ask(self, action, prompt, back):
+        self.pending = (time.monotonic() + 300, action)
+        return prompt + "\n\nSend a message within five minutes.", [[b("Cancel", back)]]
+
+    def verify(self, action, text, back):
+        token = secrets.token_hex(6)
+        self.confirm = (token, action, time.monotonic() + 60)
+        return text, [[b("Confirm", f"yes {token}"), b("Cancel", back)]]
+
+    def page(self, text, rows, back="home"):
+        return text[:3800], rows + [[b("‹ Back", back), b("🏠 Dashboard", "home")]]
+
+    async def bulk(self, raw):
+        db = self.db
+        staged = []
+        for line in raw.splitlines():
+            if not line.strip() or line.strip().startswith(("#", "//", "/*")):
+                continue
+            parts = re.sub(r"->|=>|,|[|]", " ", line).split()
+            if len(parts) not in (2, 3) or len(staged) >= 30:
+                raise ValueError()
+            src = await self.channel(self.user, parts[0])
+            dst = await self.channel(self.user, parts[1], True)
+            end = await latest(self.user, src)
+            lo = int(parts[2]) if len(parts) == 3 else None
+            if lo is not None and not 1 <= lo <= end:
+                raise ValueError()
+            staged.append((src, dst, lo, end))
+        if not staged:
+            raise ValueError()
+        with db:
+            for src, dst, lo, end in staged:
+                if (
+                    src == dst
+                    or db.execute(
+                        "SELECT 1 FROM routes WHERE src=? OR dst=?", (dst, src)
+                    ).fetchone()
+                ):
+                    raise ValueError()
+                db.execute(
+                    "INSERT OR IGNORE INTO routes(src,dst,cursor,initialized) VALUES(?,?,?,1)",
+                    (src, dst, end),
+                )
+                rid = db.execute(
+                    "SELECT id FROM routes WHERE src=? AND dst=?", (src, dst)
+                ).fetchone()[0]
+                if lo:
+                    start(db, rid, lo, end)
+        return len(staged)
+
+    async def input(self, action, value):
+        db = self.db
+        op, *args = action.split()
+        rid = int(args[0]) if args and args[0].isdigit() else 0
+        if op == "newprofile" and self.clones:
+            self.clones.create(value)
+            return self.page(
+                f"Created data/clones/{value}/.env. Fill in the credentials privately on the server, then choose Start.",
+                [],
+                "clones",
+            )
+        if op == "shared":
+            limit = int(value)
+            if not 0 <= limit <= 1000:
+                raise ValueError()
+            with db:
+                put(db, f"source:{self.route(rid)['src']}", limit)
+            return f"limits {rid}"
+        if op == "source":
+            src = await self.channel(self.user, value)
+            return self.ask(
+                f"destination {src}",
+                "Send the destination @name or numeric channel ID.",
+                "routes",
+            )
+        if op == "destination":
+            dst = await self.channel(self.user, value, True)
+            key = f"{args[0]} {dst}"
+            return self.page(
+                f"{args[0]} → {dst}\nChoose the first post.",
+                [
+                    [
+                        b("Newest only", f"create {key} new"),
+                        b("All history", f"create {key} all"),
+                    ],
+                    [b("Start at ID", f"begin {key}")],
+                ],
+                "routes",
+            )
+        if op == "first":
+            await self.bulk(f"{args[0]} {args[1]} {int(value)}")
+            return "routes"
+        if op == "bulk":
+            n = await self.bulk(value)
+            return self.page(
+                f"Saved {n} route entries.", [[b("Open routes", "routes")]]
+            )
+        if op == "range":
+            return self.page(
+                await self.command(self.user, db, f"/history {rid} {value}"),
+                [[b("Progress", f"progress {rid}")]],
+                f"route {rid}",
+            )
+        if op in ("editpool", "append"):
+            provider = args[0]
+            entries = [x.strip().lstrip("@") for x in value.split(",")]
+            if op == "append":
+                entries = names(db, provider, pool(provider)) + entries
+            if len(entries) > 12:
+                raise ValueError()
+            verified = []
+            for entry in entries:
+                if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", entry):
+                    raise ValueError()
+                obj = await self.user.get_entity("@" + entry)
+                if not getattr(obj, "bot", False):
+                    raise ValueError()
+                if obj.username not in verified:
+                    verified.append(obj.username)
+            return self.verify(
+                "poolset " + provider + " " + ",".join(verified),
+                "These bots will receive posts and links. Confirm the trusted "
+                + provider.upper()
+                + " pool\n"
+                + ", ".join(verified),
+                f"pool {provider}",
+            )
+        if rid:
+            self.route(rid)
+        with db:
+            if op == "limits":
+                c, f = map(int, value.split())
+                set_limits(db, rid, c, f)
+            elif op == "window":
+                db.execute(
+                    "UPDATE routes SET hours=? WHERE ?=0 OR id=?",
+                    (window(value), rid, rid),
+                )
+            elif op == "speed":
+                if value.isdigit() and int(value) > 86400:
+                    raise ValueError()
+                due = next_time(value, time.time(), ZONE)
+                db.execute(
+                    "UPDATE routes SET schedule=?,due=?,instant_f=0 WHERE ?=0 OR id=?",
+                    (value, due, rid, rid),
+                )
+            elif op in ("remove", "header", "footer"):
+                if len(value) > 500:
+                    raise ValueError()
+                rules = options(db, rid)
+                if op == "remove":
+                    rules.setdefault("remove", []).append(value)
+                    if len(rules["remove"]) > 20:
+                        raise ValueError()
+                elif any(kind(url) for url in URL.findall(value)):
+                    raise ValueError()
+                elif rid:
+                    db.execute(
+                        f"UPDATE routes SET {op}=? WHERE id=?",
+                        ("" if value == "-" else value, rid),
+                    )
+                else:
+                    rules[op] = "" if value == "-" else value
+                put(db, f"format:{rid}", json.dumps(rules))
+                return f"filters {rid}"
+            else:
+                raise ValueError()
+        return f"route {rid}" if rid else "config"
+
+    async def handle(self, cmd, callback, online):
+        db = self.db
+        if not callback and self.pending and not cmd.startswith("/"):
+            expiry, action = self.pending
+            self.pending = None
+            if time.monotonic() > expiry or not cmd:
+                return self.page("Input expired.", [])
+            result = await self.input(action, cmd)
+            if isinstance(result, tuple):
+                return result
+            cmd = result
+        elif not callback and not cmd.startswith("/"):
+            return None
+        self.pending = None
+        if cmd == "/start":
+            cmd = "home"
+        if cmd == "/list_chats":
+            cmd = "chats"
+        if cmd.startswith(("/set_limit ", "/add_filter ")):
+            op, scope, raw = cmd.split(maxsplit=2)
+            rid = 0 if scope == "global" else int(scope)
+            cmd = await self.input(
+                ("limits" if op == "/set_limit" else "remove") + f" {rid}", raw
+            )
+        if cmd.startswith("/"):
+            if not online:
+                return self.page(
+                    "Connect your account first.", [[b("Account", "account")]]
+                )
+            return self.page(
+                await self.command(self.user, db, cmd),
+                [[b("Routes", "routes"), b("Queues", "queue")]],
+            )
+        op, *args = cmd.split()
+        if op in {
+            "archiveconfirmed",
+            "wipe",
+            "delete",
+            "routesclear",
+            "statsreset",
+            "clear",
+            "filtersclear",
+            "poolset",
+            "history",
+            "stop",
+            "retry",
+            "skip",
+        }:
+            raise PermissionError()
+        if op == "yes":
+            confirmation = self.confirm
+            self.confirm = None
+            if (
+                not confirmation
+                or confirmation[0] != args[0]
+                or time.monotonic() > confirmation[2]
+            ):
+                return self.page("Confirmation expired.", [])
+            op, *args = confirmation[1].split()
+        else:
+            self.confirm = None
+        rid = int(args[0]) if args and args[0].isdigit() else 0
+        back = f"route {rid}" if rid else "config"
+        with db:
+            reset_day(db, time.time())
+        if op == "home":
+            total, active, c, f = db.execute(
+                "SELECT count(*),sum(enabled),sum(converted),sum(published) FROM routes"
+            ).fetchone()
+            wait = max(0, int(get(db, "wait_until") - time.time()))
+            text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {c or 0} converted   ·   {f or 0} sent\n{counts(db)}"
+            if get(db, "busy"):
+                text += "\nWorker active"
+            if wait:
+                text += f"\nTelegram cooldown  {wait}s"
+            if get(db, "batch"):
+                text += "\nPreconversion active"
+            rows = [
+                [
+                    b(
+                        "🟢 Account connected" if online else "🔑 Connect account",
+                        "account",
+                    ),
+                    b(
+                        "▶ Resume relay" if get(db, "paused") else "⏸ Pause relay",
+                        "toggle",
+                    ),
+                ],
+                [b("📂 Manage routes", "routes"), b("🌐 Connections", "monitor")],
+                [b("📊 Statistics", "stats"), b("📋 All queues", "queue")],
+                [b("⚡ Convert all now", "batch 1"), b("Daily limits", "batch 2")],
+                [b("📏 Bulk limits", "limits 0"), b("⏱ Posting time", "time 0")],
+                [b("⚙ Global config", "config"), b("🤖 Converter bots", "pools")],
+                [b("Owner tools", "owner"), b("Help", "help")],
+                [b("↻ Refresh", "home"), b("Close", "close")],
+            ]
+            if get(db, "storage"):
+                rows.insert(0, [b("Storage full • reset", "storage")])
+            if get(db, "batch"):
+                rows.insert(1, [b("Stop preconversion", "batch 0")])
+            return text, rows
+        if op == "account":
+            return self.page(
+                "User session • " + ("connected" if online else "offline"),
+                [[b("Reconnect", "reconnect"), b("Log out", "logout")]]
+                if online
+                else [[b("Connect account • QR", "qr"), b("Local OTP", "login")]],
+            )
+        if op in ("routes", "monitor", "stats", "export"):
+            page = rid
+            total = db.execute("SELECT count(*) FROM routes").fetchone()[0]
+            rows = []
+            lines = [
+                {
+                    "routes": "Manage routes",
+                    "monitor": "Connection monitor",
+                    "stats": "Daily statistics",
+                    "export": "Route sets • source destination",
+                }[op]
+            ]
+            if op == "stats":
+                sent = db.execute(
+                    "SELECT count(*) FROM jobs WHERE state='done' AND finished>=?",
+                    (get(db, "since"),),
+                ).fetchone()[0]
+                lines.append(f"Published since reset • {sent}")
+            if op == "routes":
+                rows = [
+                    [b("＋ Add route", "source"), b("Bulk add", "bulk")],
+                    [b("Channel IDs", "chats"), b("Route sets", "export")],
+                ]
+            for r in db.execute(
+                "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 6,)
+            ):
+                if op == "export":
+                    lines.append(f"{r['src']} {r['dst']}")
+                    continue
+                if op == "stats":
+                    lines.append(
+                        f"#{r['id']} • C {r['converted']}/{r['climit'] or '∞'}  F {r['published']}/{r['flimit'] or '∞'}\n{counts(db, r['id'])}"
+                    )
+                if op == "monitor":
+                    lines.append(
+                        f"#{r['id']}  {r['error'] or ('Monitoring' if r['enabled'] else 'Paused')} • last ID {r['cursor']}"
+                    )
+                rows.append(
+                    [
+                        b(
+                            ("⏸ " if not r["enabled"] else "● ") + route_name(r),
+                            f"route {r['id']}",
+                        )
+                    ]
+                )
+            rows.append(nav(page, total, op))
+            return self.page("\n".join(lines), rows)
+        if op == "chats":
+            if not online:
+                return self.page("Connect first.", [])
+            dialogs = [d for d in await self.user.get_dialogs() if d.is_channel]
+            return self.page(
+                "Channel IDs\n"
+                + "\n".join(
+                    f"{d.id}  {d.name}" for d in dialogs[rid * 10 : rid * 10 + 10]
+                ),
+                [nav(rid, len(dialogs), "chats", 10)],
+                "routes",
+            )
+        if op in ("route", "progress"):
+            r = self.route(rid)
+            text = (
+                f"{route_name(r)}\n{r['src']} → {r['dst']}\n{counts(db, rid)}\n"
+                f"Today  C {r['converted']}/{r['climit'] or '∞'}  •  F {r['published']}/{r['flimit'] or '∞'}\n"
+                f"Schedule  {r['schedule']}  •  {r['hours'] or 'all day'}\n{r['error']}"
+            )
+            if op == "progress":
+                return self.page(
+                    progress(db, r),
+                    [
+                        [b("↻ Refresh", cmd), b("Retry failed", f"retryfailed {rid}")],
+                        [
+                            b(
+                                "Resume history" if r["paused"] else "Pause history",
+                                f"{'hresume' if r['paused'] else 'hpause'} {rid}",
+                            ),
+                            b("Stop", f"confirm stop {rid}"),
+                        ],
+                        [
+                            b("Scan all", f"confirm history {rid}"),
+                            b("Choose ID range", f"range {rid}"),
+                        ],
+                    ],
+                    back,
+                )
+            return self.page(
+                text,
+                [
+                    [
+                        b(
+                            "Pause route" if r["enabled"] else "Enable route",
+                            f"{'pause' if r['enabled'] else 'resume'} {rid}",
+                        ),
+                        b("Check connection", f"probe {rid}"),
+                    ],
+                    [
+                        b(
+                            "Instant convert " + ("ON" if r["instant_c"] else "OFF"),
+                            f"flipc {rid}",
+                        ),
+                        b(
+                            "Instant send " + ("ON" if r["instant_f"] else "OFF"),
+                            f"flipf {rid}",
+                        ),
+                    ],
+                    [
+                        b("Convert queue now", f"boost {rid}"),
+                        b("Old posts", f"progress {rid}"),
+                    ],
+                    [b("Time & interval", f"time {rid}"), b("Limits", f"limits {rid}")],
+                    [
+                        b("Filters & caption", f"filters {rid}"),
+                        b("Jobs", f"queue 0 {rid}"),
+                    ],
+                    [b("Disconnect", f"confirm delete {rid}")],
+                ],
+                "routes",
+            )
+        if op == "queue":
+            scope = int(args[1]) if len(args) > 1 else 0
+            status = args[2] if len(args) > 2 else "pending"
+            clause = {
+                "pending": "state NOT IN ('done','deleted','skipped','stopped')",
+                "held": "state IN ('review','failed')",
+                "sent": "state='done'",
+                "cached": "payload!='' AND state='ready'",
+            }[status]
+            where = f" FROM jobs WHERE (?=0 OR route=?) AND {clause}"
+            total = db.execute("SELECT count(*)" + where, (scope, scope)).fetchone()[0]
+            lines = [counts(db, scope), f"{status.title()} • {total}"]
+            rows = [
+                [
+                    b(k.title(), f"queue 0 {scope} {k}")
+                    for k in ("pending", "held", "cached", "sent")
+                ]
+            ]
+            for j in db.execute(
+                "SELECT *"
+                + where
+                + " ORDER BY id "
+                + ("DESC" if status == "sent" else "ASC")
+                + " LIMIT 6 OFFSET ?",
+                (scope, scope, rid * 6),
+            ):
+                state = (
+                    "converted"
+                    if j["payload"] and j["state"] == "ready"
+                    else j["state"]
+                )
+                lines.append(
+                    f"Job {j['id']} • #{j['route']} • {j['tag']} • {state} {j['error']}"
+                )
+                if state in ("failed", "review") and not j["missing"]:
+                    rows.append(
+                        [
+                            b(f"Retry {j['id']}", f"confirm retry {j['id']}"),
+                            b("Skip", f"confirm skip {j['id']}"),
+                        ]
+                    )
+            rows.append(
+                [
+                    b("‹", f"queue {max(0, rid - 1)} {scope} {status}"),
+                    b("Refresh", f"queue {rid} {scope} {status}"),
+                    b(
+                        "›",
+                        f"queue {min(max(0, (total - 1) // 6), rid + 1)} {scope} {status}",
+                    ),
+                ]
+            )
+            return self.page(
+                "\n".join(lines), rows, f"route {scope}" if scope else "home"
+            )
+        if op in (
+            "source",
+            "bulk",
+            "begin",
+            "range",
+            "editpool",
+            "append",
+            "remove",
+            "header",
+            "footer",
+            "speed",
+            "window",
+            "custom",
+        ):
+            prompts = {
+                "source": "Send source @name or -100 ID.",
+                "bulk": "One pair per line, up to 30. Send source destination [first ID]. Without an ID a new route starts at newest.",
+                "begin": "Send first message ID.",
+                "range": "Send inclusive start and end IDs separated by a space.",
+                "editpool": "Send trusted bot usernames separated by commas.",
+                "append": "Send a trusted bot username.",
+                "remove": "Send literal text to remove from captions.",
+                "header": "Send a header or - to clear.",
+                "footer": "Send a footer or - to clear.",
+                "speed": "Send seconds or daily slots such as 09:00,18:30.",
+                "window": "Send HH:MM-HH:MM, including overnight windows, or - for all day.",
+                "custom": "Send conversion and forwarding limits separated by a space. Use 0 for unlimited. Maximum 1000 each.",
+            }
+            return self.ask(cmd.replace("custom ", "limits "), prompts[op], "home")
+        if op == "create":
+            note = await self.command(self.user, db, "/add " + " ".join(args))
+            return self.page(note, [[b("Manage routes", "routes")]])
+        if op == "time":
+            rows = [
+                [b(label, f"interval {rid} {n}") for label, n in group]
+                for group in [
+                    [("Instant", 5), ("1 min", 60), ("5 min", 300)],
+                    [("10 min", 600), ("15 min", 900), ("30 min", 1800)],
+                    [("1 hour", 3600), ("2 hours", 7200)],
+                ]
+            ]
+            rows.extend(
+                [
+                    [b("Custom interval / slots", f"speed {rid}")],
+                    [
+                        b("All day", f"hours {rid} -"),
+                        b("19:00–23:59", f"hours {rid} 19:00-23:59"),
+                        b("Window", f"window {rid}"),
+                    ],
+                ]
+            )
+            return self.page(
+                ("All existing routes" if not rid else f"Route #{rid}")
+                + f" • {ZONE}\nInstant uses a five-second minimum.",
+                rows,
+                back,
+            )
+        if op == "shared":
+            return self.ask(
+                cmd,
+                "Send the daily conversion cap shared across this source’s routes. Use 0 to disable or 1–1000.",
+                back,
+            )
+        if op == "limits":
+            shared = get(db, f"source:{self.route(rid)['src']}") if rid else 0
+            return self.page(
+                ("All existing routes" if not rid else f"Route #{rid}")
+                + " • daily conversion and send limits",
+                [
+                    [b(str(x) if x else "Unlimited", f"cap {rid} {x}") for x in group]
+                    for group in [(50, 100, 200), (500, 1000, 0)]
+                ]
+                + [[b("Separate custom limits", f"custom {rid}")]]
+                + (
+                    [[b(f"Shared source cap • {shared or 'off'}", f"shared {rid}")]]
+                    if rid
+                    else []
+                ),
+                back,
+            )
+        if op == "filters":
+            rules = options(db, rid)
+            source = (
+                self.route(rid)
+                if rid
+                else {"header": rules.get("header"), "footer": rules.get("footer")}
+            )
+            rows = [
+                [b("Edit header", f"header {rid}"), b("Edit footer", f"footer {rid}")],
+                [
+                    b("＋ Removal text", f"remove {rid}"),
+                    b("Clear filters", f"confirm filtersclear {rid}"),
+                ],
+            ]
+            for i, term in enumerate(rules.get("remove", [])):
+                rows.append([b("Delete • " + term[:35], f"drop {rid} {i}")])
+            return self.page(
+                f"Header • {source['header'] or '—'}\nFooter • {source['footer'] or '—'}",
+                rows,
+                back,
+            )
+        if op == "pools":
+            return self.page(
+                "Converter pools • independent rotation",
+                [
+                    [b("DiskWala → DiskWala", "pool dw")],
+                    [b("TeraBox → DiskWala", "pool tb")],
+                ],
+            )
+        if op == "pool":
+            key = args[0]
+            entries = names(db, key, pool(key))
+            rows = []
+            for i, name in enumerate(entries):
+                rows.append(
+                    [
+                        b(("⭐ " if i == 0 else "↑ ") + name, f"primary {key} {i}"),
+                        b("Remove", f"dropbot {key} {i}"),
+                    ]
+                )
+            return self.page(
+                "Tap a name to make it first in rotation.",
+                rows
+                + [
+                    [
+                        b("＋ Add", f"append {key}"),
+                        b("Replace", f"editpool {key}"),
+                        b("Defaults", f"default {key}"),
+                    ]
+                ],
+                "pools",
+            )
+        if op == "config":
+            return self.page(
+                "Global configuration • bulk edits affect existing routes",
+                [
+                    [
+                        b("Caption & filters", "filters 0"),
+                        b("Converter pools", "pools"),
+                    ],
+                    [b("Limits", "limits 0"), b("Posting time", "time 0")],
+                    [b("Maintenance", "maintenance"), b("Account", "account")],
+                ],
+            )
+        if op == "owner":
+            return self.page(
+                "Owner dashboard",
+                [
+                    [b("Manage clones", "clones"), b("Maintenance", "maintenance")],
+                    [
+                        b("Connection monitor", "monitor"),
+                        b("Global settings", "config"),
+                    ],
+                ],
+            )
+        if op == "profile" and self.clones:
+            return self.ask(
+                "newprofile",
+                "Send a short profile name using only letters, numbers, - or _. Never send credentials.",
+                "clones",
+            )
+        if op == "archive" and self.clones:
+            return self.verify(
+                "archiveconfirmed " + args[0],
+                f"Stop and remove {args[0]}? Its private files will be kept.",
+                "clones",
+            )
+        if op == "archiveconfirmed" and self.clones:
+            await self.clones.archive(args[0])
+            op = "clones"
+        if op in ("launch", "halt") and self.clones:
+            if op == "launch":
+                await self.clones.launch(args[0])
+            else:
+                await self.clones.stop(args[0])
+            op = "clones"
+        if op == "clones":
+            if self.clones is None:
+                return self.page("Only the primary instance manages clones.", [])
+            return self.page(
+                "Clone instances • choose a locally provisioned profile. Never send tokens in chat.",
+                self.clones.buttons(),
+                "owner",
+            )
+        if op == "maintenance":
+            return self.page(
+                "Maintenance • pause the relay and back up data before clearing records.",
+                [
+                    [b("Reset reporting statistics", "confirm statsreset 0")],
+                    [b("Clear pending queues", "confirm clear 0")],
+                    [b("Delete all routes", "confirm routesclear 0")],
+                    [b("Reset relay database", "confirm wipe 0")],
+                ],
+                "owner",
+            )
+        if op == "help":
+            return self.page(
+                "Connect account → Manage routes → Add route. Choose newest, all or a starting ID.\n\nOld posts controls the history scan. Instant convert prepares posts ahead of the schedule. Instant send bypasses hours and delay but respects quotas.\n\nBulk import accepts one source and destination per line. Check delivery before retrying a review job. Never send Telegram secrets here.",
+                [[b("Channel IDs", "chats"), b("Start setup", "source")]],
+            )
+        if op == "confirm":
+            label = args[0]
+            return self.verify(
+                " ".join(args),
+                f"Confirm {label} • {args[1]}?\n"
+                + {
+                    "retry": "Check the destination first to avoid duplicate delivery.",
+                    "delete": "Remove this route and all its job records.",
+                    "statsreset": "Only reporting totals reset. Daily quotas remain.",
+                    "clear": "Pending jobs will be skipped. Delivery records remain.",
+                    "routesclear": "Remove all routes and jobs.",
+                    "wipe": "Remove all routes, jobs, filters and preferences. Login stays connected.",
+                    "stop": "Live processing continues.",
+                }.get(label, "This affects the selected records."),
+                "home",
+            )
+        if op == "probe":
+            r = self.route(rid)
+            await self.channel(self.user, str(r["src"]))
+            await self.channel(self.user, str(r["dst"]), True)
+            src, dst = (
+                await self.user.get_entity(r["src"]),
+                await self.user.get_entity(r["dst"]),
+            )
+            with db:
+                db.execute(
+                    "UPDATE routes SET src_title=?,dst_title=?,error='' WHERE id=?",
+                    (src.title, dst.title, rid),
+                )
+            return self.page(f"Connected • {src.title} → {dst.title}", [], back)
+        if op in (
+            "history",
+            "stop",
+            "pause",
+            "resume",
+            "hpause",
+            "hresume",
+            "retryfailed",
+            "retry",
+            "skip",
+        ):
+            note = await self.command(
+                self.user,
+                db,
+                f"/hstop {rid} confirm" if op == "stop" else f"/{op} {rid}",
+            )
+            return self.page(
+                note,
+                [[b("Refresh", f"progress {rid}")]]
+                if op in ("history", "stop", "hpause", "hresume")
+                else [],
+                "queue" if op in ("retry", "skip") else back,
+            )
+        target = "home"
+        with db:
+            if op == "toggle":
+                put(db, "paused", int(not get(db, "paused")))
+            elif op == "storage":
+                put(db, "storage", 0)
+            elif op == "batch":
+                put(db, "batch", rid)
+            elif op in ("flipc", "flipf", "boost"):
+                col = "instant_f" if op == "flipf" else "instant_c"
+                db.execute(
+                    f"UPDATE routes SET {col}="
+                    + ("2" if op == "boost" else f"NOT {col}")
+                    + " WHERE id=?",
+                    (rid,),
+                )
+                target = back
+            elif op in ("interval", "cap", "hours"):
+                target = await self.input(
+                    {"interval": "speed", "cap": "limits", "hours": "window"}[op]
+                    + f" {rid}",
+                    args[1] if op != "cap" else f"{args[1]} {args[1]}",
+                )
+            elif op in ("primary", "dropbot", "default", "poolset"):
+                key = args[0]
+                entries = names(db, key, pool(key))
+                if op == "default":
+                    entries = []
+                elif op == "poolset":
+                    entries = args[1].split(",")
+                elif op == "primary":
+                    entries.insert(0, entries.pop(int(args[1])))
+                elif len(entries) > 1:
+                    entries.pop(int(args[1]))
+                else:
+                    return self.page("Keep at least one converter.", [], f"pool {key}")
+                put(db, "bots:" + key, json.dumps(entries))
+                put(db, "pool_" + key, 0)
+                target = f"pool {key}"
+            elif op in ("filtersclear", "drop"):
+                rules = options(db, rid)
+                if op == "drop":
+                    rules["remove"].pop(int(args[1]))
+                else:
+                    rules["remove"] = []
+                put(db, f"format:{rid}", json.dumps(rules))
+                target = f"filters {rid}"
+            elif op in ("delete", "routesclear", "wipe", "clear", "statsreset"):
+                if not get(db, "paused") or get(db, "busy"):
+                    return self.page(
+                        "Pause relay and wait for the current worker cycle to finish first.",
+                        [],
+                    )
+                if op == "statsreset":
+                    put(db, "since", time.time())
+                elif op == "clear":
+                    db.execute(
+                        "UPDATE jobs SET state='skipped',payload='',retry_at=0 WHERE state IN ('ready','failed')"
+                    )
+                else:
+                    db.execute("DELETE FROM jobs WHERE ?=0 OR route=?", (rid, rid))
+                    db.execute("DELETE FROM routes WHERE ?=0 OR id=?", (rid, rid))
+                    if rid:
+                        db.execute(
+                            "DELETE FROM settings WHERE key=?", (f"format:{rid}",)
+                        )
+                    else:
+                        db.execute(
+                            "DELETE FROM settings WHERE key LIKE 'format:%' AND key!='format:0'"
+                        )
+                    if op == "wipe":
+                        db.execute("DELETE FROM settings")
+                        for key, val in (("last", 0), ("burst", 0), ("paused", 1)):
+                            put(db, key, val)
+            else:
+                raise ValueError()
+        return await self.handle(target, True, online)

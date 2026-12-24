@@ -1,10 +1,12 @@
 import asyncio
+import json
 import os
 import time
 
 from telethon import errors, types
 
 from backlog import failure, initialize, mark_missing, reconcile, rotate
+from controls import can_convert, can_send, clean, get, names, put, reset_day
 from core import accepted, choose, converted_caption, ingest, links, next_time, render
 
 ZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
@@ -12,6 +14,10 @@ BOTS = {
     "dw": os.getenv("DW_BOT", "DW2DW_LinkConverterBot"),
     "tb": os.getenv("TB_BOT", "TB2DW_2_LinkConverterBot"),
 }
+
+
+class StorageFull(Exception):
+    pass
 
 
 class NoVerifiedReply(Exception):
@@ -96,6 +102,17 @@ async def convert(client, provider, url, original=None, *, name=None):
         await asyncio.sleep(4)
         # Fetch again to see edits to a progress message.
         batch = await client.get_messages(bot, min_id=sent.id, limit=25)
+        if any(
+            not m.out
+            and m.reply_to_msg_id == sent.id
+            and any(
+                x in (m.raw_text or "").lower()
+                for x in ("storage full", "storage is full", "storage limit reached")
+            )
+            and not links([m])
+            for m in batch
+        ):
+            raise StorageFull()
         match = select_reply(batch, sent.id, provider, url, original)
         if match:
             return match
@@ -165,20 +182,39 @@ async def publish(client, db, job):
     if not urls:
         raise SourceChanged()
     outputs = []
-    for url, provider in urls.items():
-        forward = (
-            os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
-        )
-        result, reply = await convert(
-            client,
-            provider,
-            url,
-            messages[0] if forward else None,
-            name=rotate(db, provider, pool(provider)),
-        )
-        if result in urls or result in outputs:
-            raise NoVerifiedReply()
-        outputs.append(result)
+    forward = os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
+    reply = None
+    if job["payload"]:
+        data = json.loads(job["payload"])
+        if data["urls"] != list(urls):
+            raise SourceChanged()
+        outputs = data["body"]
+    else:
+        for url, provider in urls.items():
+            if get(db, "paused"):
+                return
+            entries = names(db, provider, pool(provider))
+            for attempt in range(len(entries)):
+                try:
+                    result, reply = await convert(
+                        client,
+                        provider,
+                        url,
+                        messages[0] if forward else None,
+                        name=rotate(db, provider, entries),
+                    )
+                    break
+                except (
+                    ValueError,
+                    errors.UserIsBlockedError,
+                    errors.UsernameNotOccupiedError,
+                    errors.UsernameInvalidError,
+                ):
+                    if attempt + 1 == len(entries):
+                        raise
+            if result in urls or result in outputs:
+                raise NoVerifiedReply()
+            outputs.append(result)
     media = [
         m.media
         for m in messages
@@ -197,7 +233,7 @@ async def publish(client, db, job):
         for m in messages
     ):
         raise SourceChanged()
-    if forward:
+    if forward and reply is not None:
         outputs = [
             converted_caption(messages[0].raw_text or "", reply.raw_text or "", result)
         ]
@@ -207,21 +243,50 @@ async def publish(client, db, job):
             if reply.noforwards:
                 raise SourceChanged()
             media = [reply.media]
-    text = render(job, outputs)
-    if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
-        raise ValueError("Post too long")
-    current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
-    if (
-        not current["enabled"]
-        or (
-            job["history"]
-            and (current["paused"] or current["generation"] != job["generation"])
-        )
-        or any(current[k] != job[k] for k in ("schedule", "header", "footer", "due"))
-    ):
-        return
     with db:
-        db.execute("UPDATE jobs SET state='sending' WHERE id=?", (job["job"],))
+        reset_day(db, time.time())
+        current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
+        if (
+            not current
+            or not current["enabled"]
+            or get(db, "paused")
+            or (
+                job["history"]
+                and (current["paused"] or current["generation"] != job["generation"])
+            )
+        ):
+            return
+        if not job["payload"]:
+            cap = get(db, f"source:{current['src']}")
+            if (
+                cap
+                and db.execute(
+                    "SELECT sum(converted) FROM routes WHERE src=?", (current["src"],)
+                ).fetchone()[0]
+                >= cap
+            ):
+                return
+            if not can_convert(current):
+                return
+            data = json.dumps({"urls": list(urls), "body": outputs})
+            if not db.execute(
+                "UPDATE jobs SET payload=?,state='ready',error='',retry_at=0 WHERE id=? AND state IN ('ready','failed')",
+                (data, job["job"]),
+            ).rowcount:
+                return
+            db.execute(
+                "UPDATE routes SET converted=converted+1 WHERE id=?", (job["id"],)
+            )
+        if not can_send(current, time.time()):
+            return
+        text = render(current, clean(db, current, outputs))
+        if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
+            raise ValueError("Post too long")
+        if not db.execute(
+            "UPDATE jobs SET state='sending' WHERE id=? AND state IN ('ready','failed')",
+            (job["job"],),
+        ).rowcount:
+            return
     if media:
         await client.send_file(
             job["dst"],
@@ -232,16 +297,32 @@ async def publish(client, db, job):
     else:
         await client.send_message(job["dst"], text, parse_mode=None, link_preview=False)
     with db:
-        db.execute("UPDATE jobs SET state='done',error='' WHERE id=?", (job["job"],))
         db.execute(
-            "UPDATE routes SET due=? WHERE id=?",
-            (next_time(job["schedule"], time.time(), ZONE), job["id"]),
+            "UPDATE jobs SET state='done',error='',payload='',finished=? WHERE id=?",
+            (time.time(), job["job"]),
+        )
+        db.execute(
+            "UPDATE routes SET published=published+1,due=? WHERE id=?",
+            (next_time(current["schedule"], time.time(), ZONE), job["id"]),
         )
 
 
 async def tick(client, db):
     now = time.time()
     with db:
+        reset_day(db, now)
+        db.execute("""UPDATE routes SET instant_c=0 WHERE instant_c=2 AND pos>=hi AND NOT EXISTS
+           (SELECT 1 FROM jobs WHERE route=routes.id AND payload='' AND (state='ready' OR retry_at>0))""")
+        if (
+            get(db, "batch")
+            and not db.execute("""SELECT 1 FROM jobs j JOIN routes r ON j.route=r.id
+             WHERE r.enabled AND j.payload='' AND j.state IN ('ready','failed') AND (j.state='ready' OR j.retry_at>0)
+             AND (r.pos<r.hi OR j.history=0 OR r.paused=0) LIMIT 1""").fetchone()
+            and not db.execute(
+                "SELECT 1 FROM routes WHERE enabled AND paused=0 AND pos<hi"
+            ).fetchone()
+        ):
+            put(db, "batch", 0)
         for r in db.execute(
             "SELECT * FROM routes WHERE enabled AND due<=?", (now,)
         ).fetchall():
@@ -261,6 +342,9 @@ async def tick(client, db):
         )
     try:
         await publish(client, db, job)
+    except StorageFull:
+        with db:
+            put(db, "storage", 1)
     except errors.FloodWaitError:
         with db:
             db.execute(
@@ -283,11 +367,19 @@ async def tick(client, db):
 async def run(client, db):
     last_scan = last_audit = 0
     while True:
+        wait = get(db, "wait_until") - time.time()
+        if get(db, "paused") or get(db, "storage") or wait > 0:
+            await asyncio.sleep(3)
+            continue
+        with db:
+            put(db, "busy", 1)
         try:
             if time.time() - last_scan >= 30:
                 for route in db.execute(
                     "SELECT * FROM routes WHERE enabled"
                 ).fetchall():
+                    if get(db, "paused"):
+                        break
                     try:
                         await scan(client, db, route)
                         if time.time() - last_audit >= 300:
@@ -304,6 +396,10 @@ async def run(client, db):
                 if last_scan - last_audit >= 300:
                     last_audit = last_scan
             await tick(client, db)
-            await asyncio.sleep(5)
         except errors.FloodWaitError as e:
-            await asyncio.sleep(e.seconds + 2)
+            with db:
+                put(db, "wait_until", int(time.time() + e.seconds + 2))
+        finally:
+            with db:
+                put(db, "busy", 0)
+        await asyncio.sleep(5)

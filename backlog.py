@@ -7,6 +7,16 @@ def migrate(db):
     with db:
         for table, fields in {
             "routes": [
+                "climit INTEGER DEFAULT 0",
+                "flimit INTEGER DEFAULT 0",
+                "day TEXT DEFAULT ''",
+                "hours TEXT DEFAULT ''",
+                "converted INTEGER DEFAULT 0",
+                "published INTEGER DEFAULT 0",
+                "instant_c INTEGER DEFAULT 0",
+                "instant_f INTEGER DEFAULT 0",
+                "src_title TEXT DEFAULT ''",
+                "dst_title TEXT DEFAULT ''",
                 "initialized INTEGER DEFAULT 0",
                 "lo INTEGER DEFAULT 1",
                 "hi INTEGER DEFAULT 0",
@@ -18,6 +28,8 @@ def migrate(db):
                 "generation INTEGER DEFAULT 0",
             ],
             "jobs": [
+                "payload TEXT DEFAULT ''",
+                "finished REAL DEFAULT 0",
                 "history INTEGER DEFAULT 1",
                 "attempts INTEGER DEFAULT 0",
                 "retry_at REAL DEFAULT 0",

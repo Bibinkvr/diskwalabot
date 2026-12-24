@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from backlog import migrate
+from controls import get, inside, local
 
 URL = re.compile(r"""https?://[^\s<>"'\u200b]+""", re.IGNORECASE)
 DOMAINS = {
@@ -127,14 +128,26 @@ def database(path):
 
 
 def choose(db, now):
+    if get(db, "paused") or get(db, "storage"):
+        return None
+    clock = local(now).strftime("%H:%M")
+    db.create_function("inside", 2, inside)
     return db.execute(
-        """SELECT j.id AS job,j.ids,j.history,j.attempts,r.* FROM routes r JOIN jobs j
-      ON j.route=r.id WHERE r.enabled=1 AND j.missing=0 AND r.due<=?
-      AND (j.state='ready' OR (j.state='failed' AND j.retry_at>0 AND j.retry_at<=?))
-      AND (j.history=0 OR r.paused=0)
-      ORDER BY j.history != ((SELECT value FROM settings WHERE key='burst')>=4),
-      r.src >= (SELECT value FROM settings WHERE key='last'),r.src DESC,j.id LIMIT 1""",
-        (now, now),
+        """WITH usage AS (SELECT src, sum(converted) used FROM routes GROUP BY src), candidates AS (
+        SELECT j.id AS job,j.ids,j.history,j.attempts,j.payload,r.*,usage.used,coalesce(s.value,0) AS shared,
+          ((r.flimit=0 OR r.published<r.flimit) AND
+           (r.instant_f OR (r.due<=? AND inside(r.hours,?)))) AS deliver
+          FROM routes r JOIN jobs j ON j.route=r.id
+          JOIN usage ON usage.src=r.src LEFT JOIN settings s ON s.key='source:'||r.src
+          WHERE r.enabled=1 AND j.missing=0
+          AND (j.state='ready' OR (j.state='failed' AND j.retry_at>0 AND j.retry_at<=?))
+          AND (j.history=0 OR r.paused=0))
+        SELECT * FROM candidates WHERE
+        (payload!='' AND deliver) OR
+        (payload='' AND (shared=0 OR used<shared) AND (climit=0 OR converted<climit) AND (deliver OR instant_c OR ? OR (? AND (climit>0 OR shared>0))))
+        ORDER BY history != ((SELECT value FROM settings WHERE key='burst')>=4),
+        src >= (SELECT value FROM settings WHERE key='last'),src DESC, payload='' ,job LIMIT 1""",
+        (now, clock, now, get(db, "batch") == 1, get(db, "batch") == 2),
     ).fetchone()
 
 

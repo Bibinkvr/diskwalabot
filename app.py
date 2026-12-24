@@ -6,15 +6,19 @@ from getpass import getpass
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telethon import Button, TelegramClient, events, types, utils
+from telethon import TelegramClient, events, types, utils
 from telethon.errors import MessageNotModifiedError
 from telethon.sessions import MemorySession
 
 from backlog import initialize, latest, progress, start
 
-load_dotenv()
+load_dotenv(Path.cwd() / ".env")
 from account import check_owner, connect_qr
+from clones import Clones
+from controls import get, put
 from core import URL, database, kind, next_time
+from dashboard import Dashboard
+from runtime import SessionStore, acquire
 from worker import ZONE, run
 
 GUI = os.getenv("LOGIN_UI", "terminal") == "desktop"
@@ -166,93 +170,26 @@ async def command(client, db, cmd):
     return "Route updated."
 
 
-def panel(db, online, page=0):
-    rows = db.execute(
-        "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 5,)
-    ).fetchall()
-    lines = ["Relay • " + ("connected" if online else "disconnected") + " • " + ZONE]
-    buttons = []
-    for r in rows[:5]:
-        counts = " ".join(
-            f"{s} {n}"
-            for s, n in db.execute(
-                "SELECT state,count(*) FROM jobs WHERE route=? GROUP BY state",
-                (r["id"],),
-            )
-        )
-        lines.append(
-            f"#{r['id']}  {r['src']} → {r['dst']}\n{r['schedule']} • {counts or 'empty'} {r['error']}"
-        )
-        history_action = "hresume" if r["paused"] else "hpause"
-        buttons.append(
-            [
-                Button.inline(f"Progress #{r['id']}", f"/progress {r['id']}"),
-                Button.inline(
-                    "Resume history" if r["paused"] else "Pause history",
-                    f"/{history_action} {r['id']}",
-                ),
-            ]
-        )
-        verb = "pause" if r["enabled"] else "resume"
-        buttons.append(
-            [
-                Button.inline(f"{verb.title()} #{r['id']}", f"/{verb} {r['id']}"),
-                Button.inline("Scan history", f"/history {r['id']}"),
-            ]
-        )
-    nav = [Button.inline("Refresh", f"p{page}")]
-    if page:
-        nav.insert(0, Button.inline("‹", f"p{page - 1}"))
-    if len(rows) > 5:
-        nav.append(Button.inline("›", f"p{page + 1}"))
-    buttons.extend(
-        [
-            nav,
-            [
-                Button.inline("Add / configure", "help"),
-                Button.inline("Held jobs", "held"),
-            ],
-            [Button.inline("Account connected", "login")]
-            if online
-            else [
-                Button.inline("Connect account • QR", "qr"),
-                Button.inline("Local OTP", "login"),
-            ],
-        ]
-    )
-    return "\n\n".join(lines), buttons
-
-
-HELP = """Use your private admin chat
-/add @source -1001234567890 new
-/add -1001234567890 @destination all
-/history 1 100 2500 (inclusive IDs)
-/progress 1
-/hpause 1 or /hresume 1 (live continues)
-/hstop 1 confirm (stop history)
-/retryfailed 1 (all failed conversions)
-/schedule 1 09:00,18:30
-/schedule 1 120
-/header 1 Your title
-/footer 1 Your footer
-Use - to clear a template. Numbers above are route IDs.
-After checking delivery use /retry JOB or /skip JOB.
-/start opens the dashboard. Never send passwords or codes here."""
-
-
 async def main():
     os.umask(0o077)
     Path("data").mkdir(exist_ok=True, mode=0o700)
+    guard = acquire("data/relay.lock")
+    sessions = SessionStore("data", os.getenv("SESSION_KEY"))
     API = (int(os.environ["API_ID"]), os.environ["API_HASH"])
     OWNER = int(os.environ["OWNER_ID"])
-    user = TelegramClient(
-        "data/account", *API, flood_sleep_threshold=0, request_retries=0
-    )
+
+    def client():
+        return TelegramClient(
+            sessions.open(), *API, flood_sleep_threshold=0, request_retries=0
+        )
+
+    user = client()
     await user.connect()
     if "--login" in sys.argv:
         try:
             await login(user)
             await check_owner(user, OWNER)
+            sessions.save(user)
         finally:
             await user.disconnect()
         return
@@ -261,20 +198,48 @@ async def main():
     await admin.start(bot_token=os.environ["BOT_TOKEN"])
     worker = None
     lock = asyncio.Lock()
+    clones = None if os.getenv("RELAY_CHILD") else Clones()
+    if clones:
+        await clones.restore()
+    ui = Dashboard(db, user, command, channel, clones)
+    with db:
+        put(db, "busy", 0)
 
     async def activate():
         nonlocal worker
         if worker is None or worker.done():
             await check_owner(user, OWNER)
+            sessions.save(user)
             await user.get_dialogs()
             worker = asyncio.create_task(run(user, db))
 
     if await user.is_user_authorized():
         await activate()
 
+    refresh_task = None
+
+    async def refresh(event, cmd):
+        for _ in range(20):
+            await asyncio.sleep(30)
+            if lock.locked() or ui.pending or ui.confirm:
+                return
+            try:
+                async with lock:
+                    text, buttons = await ui.handle(
+                        cmd, True, worker is not None and not worker.done()
+                    )
+                    await event.edit(
+                        text, buttons=buttons, parse_mode=None, link_preview=False
+                    )
+            except MessageNotModifiedError:
+                continue
+            except Exception:
+                return
+
     @admin.on(events.NewMessage(incoming=True))
     @admin.on(events.CallbackQuery())
     async def handle(e):
+        nonlocal user, worker, refresh_task
         if e.sender_id != OWNER or e.chat_id != OWNER:
             return
         callback = isinstance(e, events.CallbackQuery.Event)
@@ -282,111 +247,128 @@ async def main():
             await e.answer()
         cmd = e.data.decode() if callback else (e.raw_text or "").strip()
         online = worker is not None and not worker.done()
-        page = 0
-        note = ""
-        try:
-            if cmd in ("login", "qr") and callback:
-                if online:
-                    note = "Session active."
-                elif lock.locked():
-                    note = "Login already in progress."
-                else:
-                    async with lock:
-                        ready = await user.is_user_authorized()
-                        if not ready and cmd == "qr":
-
-                            async def local_password():
-                                return await asyncio.to_thread(
-                                    prompt, "Two-step password"
-                                )
-
-                            ready = await connect_qr(
-                                user,
-                                admin,
-                                OWNER,
-                                local_password if GUI or sys.stdin.isatty() else None,
-                            )
-                            if not ready:
-                                note = "Two-step verification required. Stop the service, run python app.py --login in a private terminal and restart."
-                        elif not ready:
-                            await admin.send_message(
-                                OWNER,
-                                "Complete login on the host. Never enter codes in this chat.",
-                            )
-                            await login(user)
-                            ready = True
-                        if ready:
-                            await activate()
-                            online = True
-                            note = "Account connected. Relay is running."
-            elif callback and cmd.startswith("stop "):
-                pass
-            elif cmd == "help":
-                note = HELP
-            elif cmd == "held":
-                note = (
-                    "\n".join(
-                        f"Job {i} • route {r} • {s} • {err}"
-                        for i, r, s, err in db.execute(
-                            "SELECT id,route,state,error FROM jobs WHERE state IN ('failed','review') AND retry_at=0 ORDER BY id LIMIT 15"
-                        )
+        if refresh_task:
+            refresh_task.cancel()
+            refresh_task = None
+        if lock.locked():
+            await e.respond("Another action is running. Please wait.")
+            return
+        async with lock:
+            try:
+                cmd = cmd or "/start"
+                if callback and cmd == "close":
+                    ui.pending = ui.confirm = None
+                    await e.delete()
+                    return
+                if callback and cmd == "logout":
+                    ui.pending = None
+                    result = ui.verify(
+                        "signout",
+                        "Disconnect this Telegram user session? Queues will stay on disk.",
+                        "account",
                     )
-                    or "No held jobs."
+                elif (
+                    callback
+                    and cmd.startswith("yes ")
+                    and ui.confirm
+                    and ui.confirm[1] == "signout"
+                ):
+                    token, _, expiry = ui.confirm
+                    ui.confirm = None
+                    if (
+                        token != cmd.split()[1]
+                        or expiry < time.monotonic()
+                        or get(db, "busy")
+                    ):
+                        result = ui.page(
+                            "Wait for the worker to finish, then confirm logout again.",
+                            [],
+                        )
+                    else:
+                        if worker:
+                            worker.cancel()
+                            await asyncio.gather(worker, return_exceptions=True)
+                        if not await user.log_out():
+                            raise RuntimeError()
+                        sessions.clear()
+                        user = client()
+                        ui.user = user
+                        await user.connect()
+                        result = await ui.handle("account", True, False)
+                elif callback and cmd in ("login", "qr", "reconnect"):
+                    ui.pending = ui.confirm = None
+                    if cmd == "reconnect" and not get(db, "busy"):
+                        if worker:
+                            worker.cancel()
+                            await asyncio.gather(worker, return_exceptions=True)
+                        await user.disconnect()
+                        await user.connect()
+                    ready = await user.is_user_authorized()
+                    if not ready and cmd == "qr":
+
+                        async def local_password():
+                            return await asyncio.to_thread(prompt, "Two-step password")
+
+                        ready = await connect_qr(
+                            user,
+                            admin,
+                            OWNER,
+                            local_password if GUI or sys.stdin.isatty() else None,
+                        )
+                    elif not ready and cmd == "login":
+                        await admin.send_message(
+                            OWNER,
+                            "Complete login on the host. Never send passwords here.",
+                        )
+                        await login(user)
+                        ready = True
+                    if ready:
+                        await activate()
+                        result = await ui.handle("home", True, True)
+                    else:
+                        result = ui.page(
+                            "For two-step verification run python app.py --login locally with the service stopped.",
+                            [],
+                        )
+                else:
+                    result = await ui.handle(cmd, callback, online)
+                if result is None:
+                    return
+                text, buttons = result
+                if callback and cmd.split()[0] in (
+                    "stats",
+                    "monitor",
+                    "progress",
+                    "queue",
+                    "home",
+                ):
+                    refresh_task = asyncio.create_task(refresh(e, cmd))
+            except TimeoutError:
+                text, buttons = ui.page("Request expired. Try again.", [])
+            except Exception as exc:
+                text, buttons = ui.page(
+                    f"Action failed ({type(exc).__name__}). Check input, account and channel permissions.",
+                    [],
                 )
-            elif cmd.startswith("p") and cmd[1:].isdigit():
-                page = int(cmd[1:])
-            elif cmd.startswith("/") and cmd != "/start":
-                note = await command(user, db, cmd) if online else "Sign in first."
-            elif cmd != "/start":
-                return
-        except TimeoutError:
-            note = "Login expired. Tap Connect account for a new QR."
-        except PermissionError:
-            note = "Account mismatch. Check OWNER_ID and restart Relay."
-        except Exception as exc:  # noqa: BLE001 - isolate each job and expose only the error type
-            note = (
-                f"Action failed ({type(exc).__name__}). Check setup or command syntax."
-            )
-        text, buttons = panel(db, online, page)
-        if online and cmd.startswith("/progress ") and note.startswith("History #"):
-            rid = int(cmd.split()[1])
-            buttons[:0] = [
-                [
-                    Button.inline("Refresh progress", f"/progress {rid}"),
-                    Button.inline("Retry failed", f"/retryfailed {rid}"),
-                ],
-                [
-                    Button.inline("30s interval", f"/schedule {rid} 30"),
-                    Button.inline("60s interval", f"/schedule {rid} 60"),
-                    Button.inline("Stop history…", f"stop {rid}"),
-                ],
-            ]
-        if online and callback and cmd.startswith("stop "):
-            rid = int(cmd.split()[1])
-            note = (
-                f"Stop all pending history for route {rid}? Live posts will continue."
-            )
-            buttons.insert(
-                0,
-                [
-                    Button.inline("Confirm stop", f"/hstop {rid} confirm"),
-                    Button.inline("Cancel", f"/progress {rid}"),
-                ],
-            )
-        try:
-            await (e.edit if callback else e.respond)(
-                (note + "\n\n" + text).strip(), buttons=buttons, parse_mode=None
-            )
-        except MessageNotModifiedError:
-            pass
+            try:
+                await (e.edit if callback else e.respond)(
+                    text, buttons=buttons, parse_mode=None, link_preview=False
+                )
+            except MessageNotModifiedError:
+                pass
 
     try:
         await admin.run_until_disconnected()
     finally:
+        if refresh_task:
+            refresh_task.cancel()
+        if clones:
+            await clones.close()
         if worker:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         await user.disconnect()
+        guard.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,280 @@
+import time
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+from app import command
+from controls import get, inside, put, reset_day
+from core import database
+from dashboard import Dashboard
+from test_backlog import Source
+from test_relay import OUT, msg
+from worker import StorageFull, scan, tick
+
+
+class DashboardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db = database(":memory:")
+        self.addCleanup(self.db.close)
+        self.client = Source(3)
+        self.client.get_entity = AsyncMock(
+            return_value=NS(title="Channel", bot=True, username="ExampleBot")
+        )
+        self.client.get_dialogs = AsyncMock(return_value=[])
+
+        async def channel(client, value, destination=False):
+            return int(value)
+
+        self.ui = Dashboard(self.db, self.client, command, channel)
+        with self.db:
+            self.db.execute("INSERT INTO routes(src,dst,cursor) VALUES(-1,-2,0)")
+
+    def r(self):
+        return self.ui.route(1)
+
+    async def click(self, cmd):
+        text, rows = await self.ui.handle(cmd, True, True)
+        self.assertTrue(text)
+        self.assertLessEqual(len(text), 4096)
+        for row in rows:
+            for btn in row:
+                self.assertLessEqual(len(btn.data), 64)
+        return rows
+
+    async def reply(self, value):
+        return await self.ui.handle(value, False, True)
+
+    async def test_menus(self):
+        for cmd in (
+            "home",
+            "routes",
+            "monitor",
+            "stats",
+            "export",
+            "route 1",
+            "progress 1",
+            "queue",
+            "queue 0 1 cached",
+            "pools",
+            "pool dw",
+            "pool tb",
+            "time 0",
+            "limits 1",
+            "config",
+            "maintenance",
+            "owner",
+            "filters 1",
+            "chats",
+            "help",
+            "account",
+            "probe 1",
+            "clones",
+        ):
+            await self.click(cmd)
+
+    async def test_inline_creation_and_range(self):
+        await self.click("source")
+        await self.reply("-3")
+        _, rows = await self.reply("-4")
+        await self.ui.bulk("-3 -> -4 2")
+        self.assertEqual(self.ui.route(2)["pos"], 1)
+        await self.click("range 2")
+        await self.reply("1 3")
+        self.assertEqual(self.ui.route(2)["lo"], 1)
+        with self.assertRaises(ValueError):
+            await self.ui.bulk("-7 -8\n-8 -9")
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM routes").fetchone()[0], 2
+        )
+
+    async def test_approval_replay(self):
+        await self.click("toggle")
+        rows = await self.click("confirm delete 1")
+        token = rows[0][0].data.decode()
+        await self.click(token)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM routes").fetchone()[0], 0
+        )
+        text, _ = await self.ui.handle(token, True, True)
+        self.assertIn("expired", text)
+        with self.assertRaises(PermissionError):
+            await self.click("wipe 0")
+
+    async def test_pool(self):
+        await self.click("editpool dw")
+        _, rows = await self.reply("@ExampleBot")
+        self.assertEqual(get(self.db, "bots:dw"), 0)
+        await self.click(rows[0][0].data.decode())
+        self.assertIn("ExampleBot", get(self.db, "bots:dw"))
+
+    async def test_caption_quota_and_cache(self):
+        await scan(self.client, self.db, self.r())
+        await self.click("custom 1")
+        await self.reply("1 1")
+        await self.click("interval 1 3600")
+        await self.click("flipc 1")
+        await self.click("header 0")
+        await self.reply("Global")
+        await self.click("footer 1")
+        await self.reply("Footer")
+        await self.click("remove 0")
+        await self.reply("diskwala")
+        with patch("worker.convert", return_value=(OUT, msg(8, OUT))) as send:
+            await tick(self.client, self.db)
+            await tick(self.client, self.db)
+            self.assertEqual(self.r()["converted"], 1)
+            self.client.send_message.assert_not_awaited()
+            await self.click("flipf 1")
+            await tick(self.client, self.db)
+            await tick(self.client, self.db)
+            self.assertEqual(self.r()["published"], 1)
+            self.assertEqual(send.await_count, 1)
+            self.assertEqual(
+                self.client.send_message.await_args.args[1],
+                "Global\n\n" + OUT + "\n\nFooter",
+            )
+        with self.db:
+            reset_day(self.db, time.time() + 86400)
+        self.assertEqual(self.r()["converted"], 0)
+
+    async def test_storage_and_pause(self):
+        await scan(self.client, self.db, self.r())
+        with patch("worker.convert", side_effect=StorageFull()) as c:
+            await self.click("toggle")
+            await tick(self.client, self.db)
+            c.assert_not_awaited()
+            await self.click("toggle")
+            await tick(self.client, self.db)
+            self.assertEqual(get(self.db, "storage"), 1)
+            await self.click("storage")
+            self.assertFalse(get(self.db, "storage"))
+
+    async def test_skip_expired_slot(self):
+        with self.db:
+            self.db.execute("UPDATE routes SET schedule='17:00',due=1")
+        await tick(self.client, self.db)
+        self.assertEqual(self.r()["published"], 0)
+
+    async def test_windows(self):
+        self.assertTrue(inside("22:00-06:00", "01:00"))
+        self.assertFalse(inside("22:00-06:00", "12:00"))
+        await self.click("hours 0 19:00-23:59")
+        self.assertEqual(self.r()["hours"], "19:00-23:59")
+        await self.click("cap 0 100")
+        self.assertEqual(self.r()["flimit"], 100)
+
+    async def test_actual_add_via_inline_buttons(self):
+        attrs = AsyncMock(return_value=NS())
+        from telethon import types
+
+        channels = [
+            types.Channel(
+                id=i,
+                title=str(i),
+                photo=types.ChatPhotoEmpty(),
+                date=None,
+                creator=True,
+                broadcast=True,
+            )
+            for i in (3, 4)
+        ]
+        attrs.side_effect = channels
+        self.client.get_entity = attrs
+        await self.click("source")
+        await self.reply("-1000000000003")
+        _, rows = await self.reply("-1000000000004")
+        await self.click(rows[0][1].data.decode())
+        self.assertEqual(self.ui.route(2)["hi"], 3)
+
+    async def test_duplicate_process_guard(self):
+        from tempfile import TemporaryDirectory
+
+        from runtime import acquire
+
+        with TemporaryDirectory() as folder:
+            path = folder + "/lock"
+            guard = acquire(path)
+            with self.assertRaises(RuntimeError):
+                acquire(path)
+            guard.close()
+            acquire(path).close()
+
+    async def test_encrypted_roundtrip(self):
+        from tempfile import TemporaryDirectory
+
+        from cryptography.fernet import Fernet
+        from telethon.crypto import AuthKey
+
+        from runtime import SessionStore
+
+        with TemporaryDirectory() as folder:
+            store = SessionStore(folder, Fernet.generate_key().decode())
+            ses = store.open()
+            ses.set_dc(2, "127.0.0.1", 443)
+            ses.auth_key = AuthKey(data=bytes(range(256)))
+            store.save(NS(session=ses))
+            self.assertEqual(store.open().auth_key.key, ses.auth_key.key)
+            self.assertNotIn(ses.save().encode(), store.path.read_bytes())
+            with self.assertRaises(RuntimeError):
+                SessionStore(folder, None)
+            store.clear()
+            self.assertFalse(store.path.exists())
+
+    async def test_clone_lifecycle(self):
+        from tempfile import TemporaryDirectory
+
+        from clones import Clones
+
+        with TemporaryDirectory() as folder:
+            manager = Clones(__import__("pathlib").Path(folder))
+            self.ui.clones = manager
+            await self.click("profile")
+            await self.reply("Shop1")
+            self.assertEqual(manager.profiles(), ["Shop1"])
+            with self.assertRaises(ValueError):
+                manager.create("../bad")
+            with self.assertRaises(ValueError):
+                await manager.launch("Shop1")
+            (manager.root / "Shop1" / ".env").write_text(
+                "OWNER_ID=9\nAPI_ID=4\nAPI_HASH=test\nBOT_TOKEN=dummy\n"
+            )
+            proc = AsyncMock()
+            proc.returncode = 0
+            with patch(
+                "clones.asyncio.create_subprocess_exec", return_value=proc
+            ) as start:
+                await self.click("launch Shop1")
+                self.assertNotIn("BOT_TOKEN", start.await_args.kwargs["env"])
+            rows = await self.click("archive Shop1")
+            await self.click(rows[0][0].data.decode())
+            self.assertEqual(manager.profiles(), [])
+
+    async def test_conversion_failover(self):
+        await scan(self.client, self.db, self.r())
+        with self.db:
+            put(self.db, "bots:dw", '["FirstBot","SecondBot"]')
+        with patch(
+            "worker.convert", side_effect=[ValueError(), (OUT, msg(5, OUT))]
+        ) as convert:
+            await tick(self.client, self.db)
+            self.assertEqual(
+                [c.kwargs["name"] for c in convert.await_args_list],
+                ["FirstBot", "SecondBot"],
+            )
+            self.client.send_message.assert_awaited_once()
+
+    async def test_shared_source_cap(self):
+        with self.db:
+            self.db.execute("INSERT INTO routes(src,dst,cursor) VALUES(-1,-3,0)")
+        for r in [self.r(), self.ui.route(2)]:
+            await scan(self.client, self.db, r)
+        await self.click("shared 1")
+        await self.reply("1")
+        with patch("worker.convert", return_value=(OUT, msg(8, OUT))) as convert:
+            await tick(self.client, self.db)
+            await tick(self.client, self.db)
+            self.assertEqual(convert.await_count, 1)
+            await self.click("shared 2")
+            await self.reply("0")
+            await tick(self.client, self.db)
+            self.assertEqual(convert.await_count, 2)
