@@ -60,8 +60,33 @@ DW_BOT=DW2DW_LinkConverterBot
 TB_BOT=TB2DW_2_LinkConverterBot
 ```
 
-Start the new TeraBox converter from the signed-in user account before resuming. Mixed posts are split by URL and published together after every link converts. Each provider uses only its configured bot.
+Start the new TeraBox converter from the signed-in user account before resuming. Mixed posts are split by URL and published together after every link converts. Each provider uses only its own configured pool.
 
 ## Upgrading from v4
 
 Stop the old process. Keep .env and data/ private and in place. Copy the new project files including account.py. Run `python -m pip install -r requirements.txt` in the existing virtual environment. Confirm OWNER_ID matches the Telegram user session before restarting. A different saved account is blocked at startup.
+
+## v6 • Large channels and live priority
+
+Stop the old worker and back up the entire private data directory first. Update the code, keep your existing .env and data directory, then restart one worker. The schema upgrades automatically. Existing jobs remain in the history queue. The first scan of each upgraded route snapshots unseen messages as history and monitors subsequent messages as live. Rollback requires restoring the backup.
+
+To process everything, send `/add @source @destination all`. For a bounded import, use `/add @source @destination new` followed by `/history 1 100 2600` with your actual route and message IDs. IDs are the final numbers of Telegram post links. Both ends are included. Deleted IDs leave gaps. Select complete albums because a boundary that cuts an adjacent album excludes it.
+
+| Dashboard command | Result |
+|---|---|
+| /progress 1 | Show ID coverage, scanned and ignored groups, publication ratio and states for the current range. Includes refresh, retry, interval and stop buttons. |
+| /hpause 1 | Pause history discovery and delivery while live processing continues |
+| /hresume 1 | Resume history |
+| /hstop 1 confirm | Stop pending history for this route. A later history scan can requeue stopped jobs. |
+| /history 1 | Rescan through the live cursor, retaining delivery records |
+| /history 1 100 2600 | Set a new historical scan range. Already queued jobs outside the range remain unless you stop history first. |
+| /retryfailed 1 | Reset all failed conversions on this route, excluding uncertain deliveries |
+| /schedule 1 60 | Apply a 60-second interval to both queues |
+
+A scan reads up to 100 live and 100 historical messages per route. The worker gives live posts the next available slot, reserving one turn for eligible history after four live attempts. Conversion already in progress is never interrupted. Schedules, converter latency and Telegram flood waits still apply. Scan percentage measures the ID range covered, while publication percentage uses eligible jobs discovered in the selected range. A completed scan can still have pending deliveries.
+
+Transient conversion failures retry after 60, 120 and 240 seconds at the earliest. Check Held jobs after retries run out. A delivery timeout goes to review immediately. Check the destination before using /retry JOB or /skip JOB. Missing source posts or incomplete albums are retired before processing. In addition, a rolling audit checks up to 100 indexed source message IDs per enabled route about every five minutes. Missing posts retain their deduplication record. No destination posts are deleted. The audit does not monitor manual deletions at the destination.
+
+### Multiple converter bots
+
+The existing single-bot settings still work. To enable rotation, set DW_BOTS or TB_BOTS in .env to comma-separated usernames for that provider, then restart. For example, if both converters are configured for your account, use `TB_BOTS=TB2DW_2_LinkConverterBot,TB2DW_LinkConverterBot`. Use only trusted bots since each may receive the original post. Start each bot and verify its linked account before adding it. Round-robin positions persist separately per provider. Telegram flood waits pause the worker across all bots.

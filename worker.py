@@ -4,6 +4,7 @@ import time
 
 from telethon import errors, types
 
+from backlog import failure, initialize, mark_missing, reconcile, rotate
 from core import accepted, choose, converted_caption, ingest, links, next_time, render
 
 ZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
@@ -31,7 +32,14 @@ def media_key(message):
 
 
 def title(message):
-    return next((" ".join(line.split()) for line in (message.raw_text or "").splitlines() if line.strip()), "")
+    return next(
+        (
+            " ".join(line.split())
+            for line in (message.raw_text or "").splitlines()
+            if line.strip()
+        ),
+        "",
+    )
 
 
 def select_reply(batch, sent_id, provider, url, original):
@@ -39,7 +47,12 @@ def select_reply(batch, sent_id, provider, url, original):
         result = accepted(msg, sent_id, url)
         if result:
             return result, msg
-    if provider != "dw" or original is None or len(batch) >= 25 or any(m.out for m in batch):
+    if (
+        provider != "dw"
+        or original is None
+        or len(batch) >= 25
+        or any(m.out for m in batch)
+    ):
         return
     key = media_key(original)
     first = title(original)
@@ -59,8 +72,19 @@ def select_reply(batch, sent_id, provider, url, original):
     return candidates[0] if candidates else None
 
 
-async def convert(client, provider, url, original=None):
-    bot = await client.get_entity(BOTS[provider])
+def pool(provider):
+    names = [
+        n.strip().lstrip("@")
+        for n in os.getenv(provider.upper() + "_BOTS", BOTS[provider]).split(",")
+        if n.strip()
+    ]
+    if not names:
+        raise ValueError("Empty converter pool")
+    return names
+
+
+async def convert(client, provider, url, original=None, *, name=None):
+    bot = await client.get_entity(name or BOTS[provider])
     if not getattr(bot, "bot", False):
         raise ValueError("Invalid converter")
     if original is not None:
@@ -79,18 +103,60 @@ async def convert(client, provider, url, original=None):
 
 
 async def scan(client, db, route):
-    batch = [
-        m
-        async for m in client.iter_messages(
-            route["src"], min_id=route["cursor"], reverse=True, limit=100
+    if not route["initialized"]:
+        route = await initialize(client, db, route)
+    for history in (False, True):
+        if history and (route["paused"] or route["pos"] >= route["hi"]):
+            continue
+        cursor = route["pos"] if history else route["cursor"]
+        end = route["hi"] if history else None
+        batch = [
+            m
+            async for m in client.iter_messages(
+                route["src"],
+                min_id=cursor,
+                max_id=end + 1 if history else 0,
+                reverse=True,
+                limit=100,
+            )
+        ]
+        excluded = set()
+        # Never send a partial album at a user-selected range boundary.
+        if batch and history:
+            for edge, neighbor in ((batch[0], route["lo"] - 1), (batch[-1], end + 1)):
+                if edge.grouped_id and neighbor > 0 and abs(edge.id - neighbor) == 1:
+                    other = await client.get_messages(route["src"], ids=neighbor)
+                    if other and other.grouped_id == edge.grouped_id:
+                        excluded.add(f"a{edge.grouped_id}")
+        current = db.execute(
+            "SELECT * FROM routes WHERE id=?", (route["id"],)
+        ).fetchone()
+        if not current["enabled"] or (
+            history
+            and (current["paused"] or current["generation"] != route["generation"])
+        ):
+            return
+        ingest(
+            db,
+            route["id"],
+            batch,
+            time.time(),
+            len(batch) == 100,
+            history=history,
+            end=end,
+            excluded=excluded,
         )
-    ]
-    ingest(db, route["id"], batch, time.time(), len(batch) == 100)
+    with db:
+        db.execute("UPDATE routes SET error='' WHERE id=?", (route["id"],))
 
 
 async def publish(client, db, job):
     ids = list(map(int, job["ids"].split(",")))
     messages = await client.get_messages(job["src"], ids=ids)
+    if len(messages) == len(ids) and any(m is None for m in messages):
+        with db:
+            mark_missing(db, job["job"])
+        return
     if len(messages) != len(ids) or any(
         not m or m.id != i or m.noforwards for m, i in zip(messages, ids)
     ):
@@ -103,7 +169,13 @@ async def publish(client, db, job):
         forward = (
             os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
         )
-        result, reply = await convert(client, provider, url, messages[0] if forward else None)
+        result, reply = await convert(
+            client,
+            provider,
+            url,
+            messages[0] if forward else None,
+            name=rotate(db, provider, pool(provider)),
+        )
         if result in urls or result in outputs:
             raise NoVerifiedReply()
         outputs.append(result)
@@ -126,8 +198,12 @@ async def publish(client, db, job):
     ):
         raise SourceChanged()
     if forward:
-        outputs = [converted_caption(messages[0].raw_text or "", reply.raw_text or "", result)]
-        if isinstance(reply.media, (types.MessageMediaPhoto, types.MessageMediaDocument)):
+        outputs = [
+            converted_caption(messages[0].raw_text or "", reply.raw_text or "", result)
+        ]
+        if isinstance(
+            reply.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
+        ):
             if reply.noforwards:
                 raise SourceChanged()
             media = [reply.media]
@@ -135,8 +211,13 @@ async def publish(client, db, job):
     if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
         raise ValueError("Post too long")
     current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
-    if not current["enabled"] or any(
-        current[k] != job[k] for k in ("schedule", "header", "footer", "due")
+    if (
+        not current["enabled"]
+        or (
+            job["history"]
+            and (current["paused"] or current["generation"] != job["generation"])
+        )
+        or any(current[k] != job[k] for k in ("schedule", "header", "footer", "due"))
     ):
         return
     with db:
@@ -174,23 +255,33 @@ async def tick(client, db):
         return
     with db:
         db.execute("UPDATE settings SET value=? WHERE key='last'", (job["src"],))
+        db.execute(
+            "UPDATE settings SET value=CASE WHEN ? THEN 0 ELSE min(4,value+1) END WHERE key='burst'",
+            (job["history"],),
+        )
     try:
         await publish(client, db, job)
     except errors.FloodWaitError:
         with db:
-            db.execute("UPDATE jobs SET state='ready' WHERE id=?", (job["job"],))
+            db.execute(
+                "UPDATE jobs SET state='ready',retry_at=0 WHERE id=? AND state!='stopped'",
+                (job["job"],),
+            )
         raise
     except Exception as exc:  # noqa: BLE001 - isolate each job and expose only the error type
-        with db:
-            db.execute(
-                """UPDATE jobs SET error=?,state=CASE WHEN state='sending'
-                       THEN 'review' ELSE 'failed' END WHERE id=?""",
-                (type(exc).__name__, job["job"]),
-            )
+        failure(
+            db,
+            job,
+            exc,
+            isinstance(
+                exc,
+                (NoVerifiedReply, OSError, errors.ServerError, errors.TimedOutError),
+            ),
+        )
 
 
 async def run(client, db):
-    last_scan = 0
+    last_scan = last_audit = 0
     while True:
         try:
             if time.time() - last_scan >= 30:
@@ -199,6 +290,8 @@ async def run(client, db):
                 ).fetchall():
                     try:
                         await scan(client, db, route)
+                        if time.time() - last_audit >= 300:
+                            await reconcile(client, db, route)
                     except errors.FloodWaitError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - isolate each job and expose only the error type
@@ -208,6 +301,8 @@ async def run(client, db):
                                 (type(exc).__name__, route["id"]),
                             )
                 last_scan = time.time()
+                if last_scan - last_audit >= 300:
+                    last_audit = last_scan
             await tick(client, db)
             await asyncio.sleep(5)
         except errors.FloodWaitError as e:

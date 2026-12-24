@@ -232,7 +232,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_disk_fallback_isolation(self):
-        from worker import select_reply, NoVerifiedReply
+        from worker import NoVerifiedReply, select_reply
         def photo(i, url, key=1, title="Sample title", reply=None):
             m = msg(i, title + "\n" + url, reply=reply)
             m.media = types.MessageMediaPhoto(photo=types.PhotoEmpty(key))

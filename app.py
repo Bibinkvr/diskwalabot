@@ -10,15 +10,13 @@ from telethon import Button, TelegramClient, events, types, utils
 from telethon.errors import MessageNotModifiedError
 from telethon.sessions import MemorySession
 
+from backlog import initialize, latest, progress, start
+
 load_dotenv()
 from account import check_owner, connect_qr
 from core import URL, database, kind, next_time
 from worker import ZONE, run
 
-os.umask(0o077)
-Path("data").mkdir(exist_ok=True, mode=0o700)
-API = (int(os.environ["API_ID"]), os.environ["API_HASH"])
-OWNER = int(os.environ["OWNER_ID"])
 GUI = os.getenv("LOGIN_UI", "terminal") == "desktop"
 
 
@@ -86,37 +84,69 @@ async def command(client, db, cmd):
             ).fetchone()
         ):
             return "Channel loop blocked. Keep source and destination sets separate."
-        if mode == "new":
-            latest = await client.get_messages(s, limit=1)
-            cursor = latest[0].id if latest else 0
-        elif mode == "all":
-            cursor = 0
-        else:
+        if mode not in ("all", "new"):
             raise ValueError()
+        cursor = await latest(client, s)
         with db:
-            db.execute(
-                "INSERT INTO routes(src,dst,cursor) VALUES(?,?,?)", (s, d, cursor)
-            )
+            rid = db.execute(
+                "INSERT INTO routes(src,dst,cursor,initialized) VALUES(?,?,?,1)",
+                (s, d, cursor),
+            ).lastrowid
+            if mode == "all":
+                start(db, rid, 1, cursor)
         return "Route enabled."
     if action in ("/retry", "/skip"):
         _, number = args
         with db:
             changed = db.execute(
-                """UPDATE jobs SET state=?,error='' WHERE id=?
+                """UPDATE jobs SET state=?,error='',retry_at=0,attempts=0 WHERE id=? AND missing=0
                               AND state IN ('review','failed')""",
                 ("ready" if action == "/retry" else "skipped", int(number)),
             ).rowcount
         return "Updated." if changed else "No matching held job."
     rid = int(args[1])
-    if not db.execute("SELECT id FROM routes WHERE id=?", (rid,)).fetchone():
+    route = db.execute("SELECT * FROM routes WHERE id=?", (rid,)).fetchone()
+    if not route:
         return "Unknown route."
+    if action == "/progress":
+        return progress(db, route)
+    if action == "/history":
+        if not route["initialized"]:
+            route = await initialize(client, db, route)
+        if len(args) == 4:
+            lo, hi = map(int, args[2:])
+            if not 1 <= lo <= hi <= route["cursor"]:
+                return f"Use inclusive IDs between 1 and {route['cursor']}."
+        elif len(args) == 2:
+            lo, hi = 1, route["cursor"]
+        else:
+            return "Use /history ROUTE [START END]"
+        with db:
+            start(db, rid, lo, hi)
+        return f"Scanning IDs {lo}–{hi}. Existing queued posts remain."
     with db:
         if action in ("/pause", "/resume"):
             db.execute(
                 "UPDATE routes SET enabled=? WHERE id=?", (action == "/resume", rid)
             )
-        elif action == "/history":
-            db.execute("UPDATE routes SET cursor=0 WHERE id=?", (rid,))
+        elif action in ("/hpause", "/hresume"):
+            db.execute(
+                "UPDATE routes SET paused=? WHERE id=?", (action == "/hpause", rid)
+            )
+        elif action == "/hstop" and args[2:] == ["confirm"]:
+            db.execute(
+                "UPDATE routes SET paused=1,pos=hi,generation=generation+1 WHERE id=?",
+                (rid,),
+            )
+            db.execute(
+                "UPDATE jobs SET state='stopped',retry_at=0 WHERE route=? AND history AND state IN ('ready','failed')",
+                (rid,),
+            )
+        elif action == "/retryfailed":
+            db.execute(
+                "UPDATE jobs SET state='ready',retry_at=0,attempts=0,error='' WHERE route=? AND missing=0 AND state='failed'",
+                (rid,),
+            )
         elif action == "/schedule":
             spec = args[2]
             due = next_time(spec, time.time(), ZONE)
@@ -153,6 +183,16 @@ def panel(db, online, page=0):
         lines.append(
             f"#{r['id']}  {r['src']} → {r['dst']}\n{r['schedule']} • {counts or 'empty'} {r['error']}"
         )
+        history_action = "hresume" if r["paused"] else "hpause"
+        buttons.append(
+            [
+                Button.inline(f"Progress #{r['id']}", f"/progress {r['id']}"),
+                Button.inline(
+                    "Resume history" if r["paused"] else "Pause history",
+                    f"/{history_action} {r['id']}",
+                ),
+            ]
+        )
         verb = "pause" if r["enabled"] else "resume"
         buttons.append(
             [
@@ -172,7 +212,9 @@ def panel(db, online, page=0):
                 Button.inline("Add / configure", "help"),
                 Button.inline("Held jobs", "held"),
             ],
-            [Button.inline("Account connected", "login")] if online else [
+            [Button.inline("Account connected", "login")]
+            if online
+            else [
                 Button.inline("Connect account • QR", "qr"),
                 Button.inline("Local OTP", "login"),
             ],
@@ -184,6 +226,11 @@ def panel(db, online, page=0):
 HELP = """Use your private admin chat
 /add @source -1001234567890 new
 /add -1001234567890 @destination all
+/history 1 100 2500 (inclusive IDs)
+/progress 1
+/hpause 1 or /hresume 1 (live continues)
+/hstop 1 confirm (stop history)
+/retryfailed 1 (all failed conversions)
 /schedule 1 09:00,18:30
 /schedule 1 120
 /header 1 Your title
@@ -194,6 +241,10 @@ After checking delivery use /retry JOB or /skip JOB.
 
 
 async def main():
+    os.umask(0o077)
+    Path("data").mkdir(exist_ok=True, mode=0o700)
+    API = (int(os.environ["API_ID"]), os.environ["API_HASH"])
+    OWNER = int(os.environ["OWNER_ID"])
     user = TelegramClient(
         "data/account", *API, flood_sleep_threshold=0, request_retries=0
     )
@@ -243,18 +294,24 @@ async def main():
                     async with lock:
                         ready = await user.is_user_authorized()
                         if not ready and cmd == "qr":
+
                             async def local_password():
-                                return await asyncio.to_thread(prompt, "Two-step password")
+                                return await asyncio.to_thread(
+                                    prompt, "Two-step password"
+                                )
 
                             ready = await connect_qr(
-                                user, admin, OWNER,
+                                user,
+                                admin,
+                                OWNER,
                                 local_password if GUI or sys.stdin.isatty() else None,
                             )
                             if not ready:
                                 note = "Two-step verification required. Stop the service, run python app.py --login in a private terminal and restart."
                         elif not ready:
                             await admin.send_message(
-                                OWNER, "Complete login on the host. Never enter codes in this chat."
+                                OWNER,
+                                "Complete login on the host. Never enter codes in this chat.",
                             )
                             await login(user)
                             ready = True
@@ -262,6 +319,8 @@ async def main():
                             await activate()
                             online = True
                             note = "Account connected. Relay is running."
+            elif callback and cmd.startswith("stop "):
+                pass
             elif cmd == "help":
                 note = HELP
             elif cmd == "held":
@@ -269,7 +328,7 @@ async def main():
                     "\n".join(
                         f"Job {i} • route {r} • {s} • {err}"
                         for i, r, s, err in db.execute(
-                            "SELECT id,route,state,error FROM jobs WHERE state IN ('failed','review') ORDER BY id LIMIT 15"
+                            "SELECT id,route,state,error FROM jobs WHERE state IN ('failed','review') AND retry_at=0 ORDER BY id LIMIT 15"
                         )
                     )
                     or "No held jobs."
@@ -289,6 +348,31 @@ async def main():
                 f"Action failed ({type(exc).__name__}). Check setup or command syntax."
             )
         text, buttons = panel(db, online, page)
+        if online and cmd.startswith("/progress ") and note.startswith("History #"):
+            rid = int(cmd.split()[1])
+            buttons[:0] = [
+                [
+                    Button.inline("Refresh progress", f"/progress {rid}"),
+                    Button.inline("Retry failed", f"/retryfailed {rid}"),
+                ],
+                [
+                    Button.inline("30s interval", f"/schedule {rid} 30"),
+                    Button.inline("60s interval", f"/schedule {rid} 60"),
+                    Button.inline("Stop history…", f"stop {rid}"),
+                ],
+            ]
+        if online and callback and cmd.startswith("stop "):
+            rid = int(cmd.split()[1])
+            note = (
+                f"Stop all pending history for route {rid}? Live posts will continue."
+            )
+            buttons.insert(
+                0,
+                [
+                    Button.inline("Confirm stop", f"/hstop {rid} confirm"),
+                    Button.inline("Cancel", f"/progress {rid}"),
+                ],
+            )
         try:
             await (e.edit if callback else e.respond)(
                 (note + "\n\n" + text).strip(), buttons=buttons, parse_mode=None

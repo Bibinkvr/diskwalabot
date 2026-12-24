@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from backlog import migrate
+
 URL = re.compile(r"""https?://[^\s<>"'\u200b]+""", re.IGNORECASE)
 DOMAINS = {
     "dw": {"diskwala.com"},
@@ -66,9 +68,12 @@ def same_disk_file(a, b):
 
 
 def accepted(message, request, original, *, matched_media=False):
-    if message.out or (message.reply_to_msg_id != request and not (
-        matched_media and message.reply_to_msg_id is None and kind(original) == "dw"
-    )):
+    if message.out or (
+        message.reply_to_msg_id != request
+        and not (
+            matched_media and message.reply_to_msg_id is None and kind(original) == "dw"
+        )
+    ):
         return
     results = links([message])
     if len(results) == 1:
@@ -117,20 +122,27 @@ def database(path):
     INSERT OR IGNORE INTO settings VALUES('last',0);
     UPDATE jobs SET state='review',error='Delivery uncertain' WHERE state='sending';
     """)
+    migrate(db)
     return db
 
 
 def choose(db, now):
     return db.execute(
-        """SELECT j.id AS job,j.ids,r.* FROM routes r JOIN jobs j
-      ON j.route=r.id WHERE r.enabled=1 AND j.state='ready' AND r.due<=?
-      ORDER BY r.src >= (SELECT value FROM settings WHERE key='last'),r.src DESC,
-      j.id LIMIT 1""",
-        (now,),
+        """SELECT j.id AS job,j.ids,j.history,j.attempts,r.* FROM routes r JOIN jobs j
+      ON j.route=r.id WHERE r.enabled=1 AND j.missing=0 AND r.due<=?
+      AND (j.state='ready' OR (j.state='failed' AND j.retry_at>0 AND j.retry_at<=?))
+      AND (j.history=0 OR r.paused=0)
+      ORDER BY j.history != ((SELECT value FROM settings WHERE key='burst')>=4),
+      r.src >= (SELECT value FROM settings WHERE key='last'),r.src DESC,j.id LIMIT 1""",
+        (now, now),
     ).fetchone()
 
 
-def ingest(db, route, messages, now, full=False):
+def ingest(
+    db, route, messages, now, full=False, *, history=False, end=None, excluded=()
+):
+    column = "pos" if history else "cursor"
+    complete = not full
     groups = {}
     for m in messages:
         tag = f"a{m.grouped_id}" if m.grouped_id else f"m{m.id}"
@@ -141,15 +153,20 @@ def ingest(db, route, messages, now, full=False):
             if (
                 full and last is messages[-1] and last.grouped_id
             ) or now - last.date.timestamp() < 12:
+                complete = False
                 break
-            if links(group):
+            eligible = tag not in excluded and bool(links(group))
+            if eligible:
                 db.execute(
-                    "INSERT OR IGNORE INTO jobs(route,tag,ids) VALUES(?,?,?)",
-                    (route, tag, ",".join(str(m.id) for m in group)),
+                    "INSERT INTO jobs(route,tag,ids,history) VALUES(?,?,?,?) ON CONFLICT(route,tag) DO UPDATE SET state='ready',attempts=0 WHERE jobs.state='stopped' AND jobs.missing=0",
+                    (route, tag, ",".join(str(m.id) for m in group), int(history)),
                 )
             db.execute(
-                "UPDATE routes SET cursor=?,error='' WHERE id=?", (last.id, route)
+                f"UPDATE routes SET {column}=?,error='',scanned=scanned+?,ignored=ignored+? WHERE id=?",
+                (last.id, int(history), int(history and not eligible), route),
             )
+        if history and complete:
+            db.execute("UPDATE routes SET pos=? WHERE id=?", (end, route))
 
 
 def converted_caption(source, reply, output):
@@ -159,19 +176,32 @@ def converted_caption(source, reply, output):
     inserted = False
     for raw in reply.splitlines():
         line = raw.strip()
-        if re.search(r"(?i)\b(?:backup|filenext|subscribe|join telegram|click here|watch now)\b", line) and output not in line:
+        if (
+            re.search(
+                r"(?i)\b(?:backup|filenext|subscribe|join telegram|click here|watch now)\b",
+                line,
+            )
+            and output not in line
+        ):
             continue
         if re.fullmatch(r"[_─—-]+", line):
             continue
         if output in line and not inserted:
             prefix = line.partition(output)[0].strip()
-            label = prefix + " " if re.fullmatch(r"[A-Za-z0-9]{1,8}\s*:", prefix) else ""
+            label = (
+                prefix + " " if re.fullmatch(r"[A-Za-z0-9]{1,8}\s*:", prefix) else ""
+            )
             if prefix in ("📥", "📩", "📨", "📤"):
                 label = prefix
             lines.append(label + output)
             inserted = True
-        elif line and line in original and not re.search(
-            r"(?i)https?://|www\.|t\.me/|telegram\.me/|@\w|(?:terasharefile|diskwala|terabox)\.com", line
+        elif (
+            line
+            and line in original
+            and not re.search(
+                r"(?i)https?://|www\.|t\.me/|telegram\.me/|@\w|(?:terasharefile|diskwala|terabox)\.com",
+                line,
+            )
         ):
             lines.append(line)
     if not inserted:
