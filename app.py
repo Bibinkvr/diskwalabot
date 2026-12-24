@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 import os
 import sys
 import time
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events, types, utils
-from telethon.errors import MessageNotModifiedError
+from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, RPCError
 from telethon.sessions import MemorySession
 
 from backlog import initialize, latest, progress, start
@@ -63,14 +64,30 @@ async def channel(client, name, destination=False):
     except ValueError:
         await client.get_dialogs()
         entity = await client.get_entity(target)
-    if not isinstance(entity, types.Channel) or entity.noforwards:
-        raise ValueError()
-    if (
-        destination
-        and entity.broadcast
-        and not (entity.creator or getattr(entity.admin_rights, "post_messages", False))
-    ):
-        raise ValueError()
+    if not isinstance(entity, types.Channel):
+        raise PermissionError("Target must be a Telegram channel or supergroup.")
+    if entity.noforwards:
+        label = "Destination" if destination else "Source"
+        raise PermissionError(
+            f"{label} channel has Telegram content protection (no-forwards) enabled."
+        )
+    if destination:
+        if entity.broadcast and not (
+            entity.creator or getattr(entity.admin_rights, "post_messages", False)
+        ):
+            raise PermissionError(
+                "Admin permission required in the destination channel. "
+                "Make your Telegram account an admin with 'Post Messages' permission and try again."
+            )
+        if not entity.broadcast and not (entity.creator or entity.admin_rights):
+            banned = getattr(entity, "banned_rights", None) or getattr(
+                entity, "default_banned_rights", None
+            )
+            if banned and getattr(banned, "send_messages", False):
+                raise PermissionError(
+                    "Permission required in the destination group. "
+                    "Allow your Telegram account to send messages and try again."
+                )
     return utils.get_peer_id(entity)
 
 
@@ -170,6 +187,21 @@ async def command(client, db, cmd):
     return "Route updated."
 
 
+def keypad_view(value, note=""):
+    lines = ["Two-step verification", f"Code: {value if value else '(empty)'}"]
+    if note:
+        lines.append(note)
+    lines.append("Tap digits below, then tap Verify ✓ (or type letters/symbols).")
+    buttons = [
+        [Button.inline("1", "2fa_d 1"), Button.inline("2", "2fa_d 2"), Button.inline("3", "2fa_d 3")],
+        [Button.inline("4", "2fa_d 4"), Button.inline("5", "2fa_d 5"), Button.inline("6", "2fa_d 6")],
+        [Button.inline("7", "2fa_d 7"), Button.inline("8", "2fa_d 8"), Button.inline("9", "2fa_d 9")],
+        [Button.inline("⌫", "2fa_del"), Button.inline("0", "2fa_d 0"), Button.inline("Clear", "2fa_clr")],
+        [Button.inline("Verify ✓", "2fa_ok"), Button.inline("Cancel", "2fa_cancel")],
+    ]
+    return "\n".join(lines), buttons
+
+
 async def main():
     os.umask(0o077)
     Path("data").mkdir(exist_ok=True, mode=0o700)
@@ -217,6 +249,8 @@ async def main():
         await activate()
 
     refresh_task = None
+    awaiting_2fa = 0.0
+    twofa_buf = ""
 
     async def refresh(event, cmd):
         for _ in range(20):
@@ -239,7 +273,7 @@ async def main():
     @admin.on(events.NewMessage(incoming=True))
     @admin.on(events.CallbackQuery())
     async def handle(e):
-        nonlocal user, worker, refresh_task
+        nonlocal user, worker, refresh_task, awaiting_2fa, twofa_buf
         if e.sender_id != OWNER or e.chat_id != OWNER:
             return
         callback = isinstance(e, events.CallbackQuery.Event)
@@ -256,6 +290,113 @@ async def main():
         async with lock:
             try:
                 cmd = cmd or "/start"
+                if callback and cmd.startswith("2fa_"):
+                    if not awaiting_2fa or time.monotonic() > awaiting_2fa:
+                        awaiting_2fa = 0.0
+                        twofa_buf = ""
+                        text, buttons = ui.page(
+                            "Two-step verification expired. Tap Connect account → QR again.",
+                            [],
+                        )
+                    elif cmd.startswith("2fa_d "):
+                        digit = cmd.split(" ", 1)[1]
+                        if len(digit) == 1 and digit.isdigit() and len(twofa_buf) < 64:
+                            twofa_buf += digit
+                        awaiting_2fa = time.monotonic() + 180
+                        text, buttons = keypad_view(twofa_buf)
+                    elif cmd == "2fa_del":
+                        twofa_buf = twofa_buf[:-1]
+                        awaiting_2fa = time.monotonic() + 180
+                        text, buttons = keypad_view(twofa_buf)
+                    elif cmd == "2fa_clr":
+                        twofa_buf = ""
+                        awaiting_2fa = time.monotonic() + 180
+                        text, buttons = keypad_view(twofa_buf)
+                    elif cmd == "2fa_cancel":
+                        awaiting_2fa = 0.0
+                        twofa_buf = ""
+                        text, buttons = ui.page("Two-step verification cancelled.", [])
+                    elif cmd == "2fa_ok":
+                        if not twofa_buf:
+                            awaiting_2fa = time.monotonic() + 180
+                            text, buttons = keypad_view(
+                                twofa_buf, "Enter your password first."
+                            )
+                        else:
+                            password = twofa_buf
+                            twofa_buf = ""
+                            try:
+                                await user.sign_in(password=password)
+                                await check_owner(user, OWNER, fresh=True)
+                                awaiting_2fa = 0.0
+                                await activate()
+                                text, buttons = await ui.handle("home", True, True)
+                            except PasswordHashInvalidError:
+                                awaiting_2fa = time.monotonic() + 180
+                                text, buttons = keypad_view(
+                                    "", "Incorrect password. Try again."
+                                )
+                            except Exception:
+                                awaiting_2fa = 0.0
+                                raise
+                    else:
+                        text, buttons = keypad_view(twofa_buf)
+                    try:
+                        await e.edit(
+                            text,
+                            buttons=buttons,
+                            parse_mode=None,
+                            link_preview=False,
+                        )
+                    except MessageNotModifiedError:
+                        pass
+                    return
+                if awaiting_2fa:
+                    if time.monotonic() > awaiting_2fa:
+                        awaiting_2fa = 0.0
+                        twofa_buf = ""
+                        if not callback:
+                            await e.respond(
+                                "Two-step verification expired. Tap Connect account → QR again.",
+                                parse_mode=None,
+                            )
+                            return
+                    elif callback:
+                        awaiting_2fa = 0.0
+                        twofa_buf = ""
+                    else:
+                        with suppress(RPCError, OSError):
+                            await e.delete()
+                        if cmd.lower() in ("/cancel", "cancel"):
+                            awaiting_2fa = 0.0
+                            twofa_buf = ""
+                            text, buttons = ui.page(
+                                "Two-step verification cancelled.", []
+                            )
+                        else:
+                            try:
+                                await user.sign_in(password=e.raw_text or "")
+                                await check_owner(user, OWNER, fresh=True)
+                                awaiting_2fa = 0.0
+                                twofa_buf = ""
+                                await activate()
+                                text, buttons = await ui.handle("home", False, True)
+                            except PasswordHashInvalidError:
+                                awaiting_2fa = time.monotonic() + 180
+                                text, buttons = keypad_view(
+                                    "", "Incorrect two-step password. Try again or /cancel."
+                                )
+                            except Exception:
+                                awaiting_2fa = 0.0
+                                twofa_buf = ""
+                                raise
+                        await e.respond(
+                            text,
+                            buttons=buttons,
+                            parse_mode=None,
+                            link_preview=False,
+                        )
+                        return
                 if callback and cmd == "close":
                     ui.pending = ui.confirm = None
                     await e.edit(
@@ -329,10 +470,9 @@ async def main():
                         await activate()
                         result = await ui.handle("home", True, True)
                     else:
-                        result = ui.page(
-                            "For two-step verification run python app.py --login locally with the service stopped.",
-                            [],
-                        )
+                        awaiting_2fa = time.monotonic() + 180
+                        twofa_buf = ""
+                        result = keypad_view(twofa_buf)
                 else:
                     result = await ui.handle(cmd, callback, online)
                 if result is None:
@@ -346,6 +486,8 @@ async def main():
                     "home",
                 ):
                     refresh_task = asyncio.create_task(refresh(e, cmd))
+            except PermissionError as exc:
+                text, buttons = ui.page(str(exc), [])
             except TimeoutError:
                 text, buttons = ui.page("Request expired. Try again.", [])
             except Exception as exc:

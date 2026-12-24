@@ -374,6 +374,8 @@ async def run(client, db):
         with db:
             put(db, "busy", 1)
         try:
+            if not client.is_connected():
+                await client.connect()
             if time.time() - last_scan >= 30:
                 for route in db.execute(
                     "SELECT * FROM routes WHERE enabled"
