@@ -278,3 +278,95 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             await self.reply("0")
             await tick(self.client, self.db)
             self.assertEqual(convert.await_count, 2)
+
+    async def tap(self, rows, *labels):
+        for label in labels:
+            btn = next((btn for row in rows for btn in row if btn.text == label), None)
+            self.assertIsNotNone(btn, label)
+            rows = await self.click(btn.data.decode())
+        return rows
+
+    async def test_button_only_picker_and_first_id(self):
+        self.client.get_dialogs.return_value = [
+            NS(id=i, entity=NS(creator=True, broadcast=True), name=n, is_channel=True)
+            for i, n in [(-3, "Source"), (-4, "Destination")]
+        ]
+        rows = await self.click("routes")
+        await self.tap(
+            rows,
+            "＋ Add route",
+            "Choose from my channels",
+            "Source · -3",
+            "Choose from my channels",
+            "Destination · -4",
+            "Start at ID",
+            "2",
+            "✓ Apply",
+        )
+        route = self.ui.route(2)
+        self.assertEqual(
+            (route["src"], route["dst"], route["lo"], route["hi"]), (-3, -4, 2, 3)
+        )
+
+    async def test_button_only_range_limits_schedule(self):
+        await scan(self.client, self.db, self.r())
+        await self.tap(
+            await self.click("route 1"),
+            "Old posts",
+            "Choose ID range",
+            "1",
+            "Next number",
+            "3",
+            "✓ Apply",
+        )
+        self.assertEqual((self.r()["lo"], self.r()["hi"]), (1, 3))
+        await self.tap(
+            await self.click("route 1"),
+            "Limits",
+            "Separate custom limits",
+            "5",
+            "0",
+            "Next number",
+            "2",
+            "5",
+            "✓ Apply",
+        )
+        self.assertEqual((self.r()["climit"], self.r()["flimit"]), (50, 25))
+        await self.tap(
+            await self.click("route 1"),
+            "Time & interval",
+            "Custom interval / slots",
+            *"09:00,18:30",
+            "✓ Apply",
+        )
+        self.assertEqual(self.r()["schedule"], "09:00,18:30")
+        await self.tap(
+            await self.click("route 1"),
+            "Time & interval",
+            "Window",
+            *"07:00-21:00",
+            "✓ Apply",
+        )
+        self.assertEqual(self.r()["hours"], "07:00-21:00")
+
+    async def test_button_clear_and_no_chat_commands(self):
+        rows = await self.click("filters 1")
+        await self.tap(rows, "Edit header")
+        _, rows = await self.reply("News")
+        self.assertEqual(self.r()["header"], "News")
+        await self.tap(rows, "Clear header")
+        self.assertEqual(self.r()["header"], "")
+        for text in ("/pause 1", "/set_limit 1 30 10", "/hstop 1 confirm", "toggle"):
+            _, rows = await self.reply(text)
+            self.assertTrue(any(btn.data == b"routes" for row in rows for btn in row))
+        self.assertEqual(
+            (self.r()["enabled"], self.r()["climit"], self.r()["paused"]), (1, 0, 0)
+        )
+
+    async def test_expired_pad(self):
+        rows = await self.click("range 1")
+        old = rows[0][0].data.decode()
+        await self.click("speed 1")
+        text, _ = await self.ui.handle(old, True, True)
+        self.assertIn("expired", text)
+        self.assertEqual(self.r()["schedule"], "30")

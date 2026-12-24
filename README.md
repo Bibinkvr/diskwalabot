@@ -1,10 +1,10 @@
-# DiskWala Relay • v7
+# DiskWala Relay • v8
 
 Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and posts verified results. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
 
-## Upgrading from v6
+## Upgrading from v6 or v7
 
-Stop the old process and back up the complete data directory and .env privately. Pull the updated files and run `python -m pip install -r requirements.txt` inside your existing virtual environment. Start one process in the same directory. The first start adds database fields without resetting history or the live cursor. Use /start for a fresh dashboard. Previous queue totals remain available. Daily conversion and publication counters begin at zero after the upgrade. Restore the backup before rolling back to older code.
+Stop the old process and back up the complete data directory and .env privately. Pull the updated files and run `python -m pip install -r requirements.txt` inside your existing virtual environment. Start one process in the same directory. The first start adds database fields without resetting history or the live cursor. Tap Start or send any message outside a prompt to reopen the dashboard. Previous queue totals remain available. Daily conversion and publication counters begin at zero after the upgrade. Restore the backup before rolling back to older code.
 
 ## Inline dashboard
 
@@ -36,7 +36,7 @@ Send up to 30 rows in one message. The third column is an optional starting mess
 -1001234567890 -1009876543210 150
 ```
 
-Other command shortcuts include `/list_chats`, `/add_filter global text`, `/add_filter 1 text` and `/set_limit 1 100 50`. Removal filters apply to ordinary caption text, preserving URLs. Use a single dash to clear a header or footer.
+All management actions start from inline buttons. Typed slash commands open the dashboard without changing settings. Use **Close → Open dashboard** to return later. Enter text only when the bot prompts you for a value such as a custom caption, removal phrase, bot name or bulk list. Prompts expire after five minutes.
 
 ### Converter pools
 
@@ -66,26 +66,26 @@ On Windows PowerShell use `py -3.12 -m venv .venv`, then `.\.venv\Scripts\Activa
 
 1. Set API_ID and API_HASH from https://my.telegram.org/apps, BOT_TOKEN from @BotFather and OWNER_ID to your personal numeric Telegram ID. Keep these local. Set LOGIN_UI=desktop for local Tk input dialogs with OK buttons on Windows or Linux with a graphical display and Tk installed.
 2. In your user account open @DW2DW_LinkConverterBot and @TB2DW_2_LinkConverterBot. Start each and complete any DiskWala account setup they require. Verify the linked account with your own test files.
-3. Run `python app.py`. Open the dashboard bot on a second screen, send /start and press **Connect account** and choose **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. For a single screen, choose Local OTP with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
+3. Run `python app.py`. Open the dashboard bot on a second screen, tap Start and press **Connect account** and choose **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. For a single screen, choose Local OTP with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
 4. Use one process per data directory. Keep the process running. The session persists in data/account.session and the queue in data/routes.db. Protect the entire directory like your account password. Revoke the session from Telegram Devices if exposed.
 5. For continuous Linux operation after interactive login, run `pm2 start .venv/bin/python --name diskwala-relay --interpreter none -- app.py` from this directory if PM2 is installed. Stop any foreground instance first.
 
-## Private dashboard
+## Button paths
 
-Send each command separately. Replace example names and IDs. Use joined private channel IDs beginning with -100 or public @names. Grant the user account posting rights in each destination. Protected channels are excluded. Only redistribute authorized posts.
+Open **Manage routes → Add route → Choose from my channels**. Select the source and destination. You can also send a public username or a numeric channel ID at either prompt. The connected user account needs read access to sources and posting rights in destinations. Protected sources are excluded.
 
-| Command | Effect |
+| Task | Buttons |
 |---|---|
-| /add @sourceA @targetA new | Start after the current newest message |
-| /add -1001234567890 @targetB all | Scan from the oldest post and continue with new ones |
-| /add @sourceA @targetC new | Independent second destination |
-| /pause 1 or /resume 1 | Stop or restart route 1 |
-| /history 1 | Rescan old posts, keeping existing job records |
-| /schedule 1 120 | Wait at least 120 seconds between publications |
-| /schedule 1 09:00,18:30 | Start processing one queued post per slot in Asia/Kolkata by default |
-| /header 1 Today's files | Set a plain text heading |
-| /footer 1 Join @mychannel | Set a footer. Use a single dash to clear either field |
-| /retry 42 or /skip 42 | Resolve a held job using its job ID |
+| Monitor only new posts | Add route → Newest only |
+| Include the entire backlog | Add route → All history |
+| Begin at a specific message | Add route → Start at ID → digits → Apply |
+| See channel IDs | Manage routes → Channel IDs |
+| Pause or enable a route | Manage routes → select a route → Pause route or Enable route |
+| Schedule daily slots | Route → Time & interval → Custom interval / slots → 09:00,18:30 → Apply |
+| Set daily caps | Route → Limits → Separate custom limits → conversion count → Next number → posting count → Apply |
+| Change or clear captions | Route → Filters & caption → Edit or Clear header or footer |
+| Add a removal phrase | Filters & caption → Removal text |
+| Review a failed delivery | All queues → Held → Retry or Skip → Confirm |
 
 Routes are enabled immediately. Default spacing is 30 seconds after a successful send. Use new on an empty test channel to set templates before posting. Daily slots allow a minute to begin conversion. Busy workers may miss slots and conversion can finish later. A single worker rotates among eligible sources. Long conversions delay scanning. Scans catch up in batches of 100, with a 12-second settling delay for albums. Job identity uses route and source post or album ID. Reposted URLs in different messages count as different jobs.
 
@@ -93,7 +93,7 @@ Routes are enabled immediately. Default spacing is 30 seconds after a successful
 
 By default a single post with one recognized link is forwarded intact to its converter, including any original caption, media and attribution. Set FORWARD_POST=0 before launch for URL-only requests. Albums and multi-link posts always send each distinct recognized URL separately. DiskWala and TeraBox go to their respective bots. Posts without recognized links are ignored. Supported hosts are listed in core.py. No semantic advertising filter is applied to posts containing supported links.
 
-The destination receives original supported media with a rebuilt caption, or a text post containing the header, converted URLs and footer. For a single forwarded post, the relay prefers the verified reply’s photo or document. It keeps matching plain-text caption lines such as the post number and Malayalam title, plus the converted link and short label. Backup headings, Telegram invites and buttons are omitted. Albums, mixed posts and URL-only mode keep the links-only caption. Both terasharefile.com/s/ and www.diskwala.com/app/ are recognized. If a previous version skipped terasharefile.com posts, use /history ROUTE_ID once to rescan. This also queues other eligible unseen history. The relay prefers a direct reply containing one distinct DiskWala URL. For DiskWala inputs the URL path must change. If DW2DW sends a standalone message, a forwarded single post can also match by identical Telegram photo or document ID and identical first nonempty caption line (whitespace normalized, at least six letters or digits). Only newer messages in the same bot chat qualify. This is a heuristic. Avoid concurrent manual conversions and reused media with identical titles. If the bot reuploads media under a new ID, a direct reply is required. TeraBox always requires a direct reply. Edits are checked until TIMEOUT seconds. Unmatched responses, unsupported domains, unchanged URLs and incomplete conversions are held. The script cannot independently confirm file identity or ownership of a returned link.
+The destination receives original supported media with a rebuilt caption, or a text post containing the header, converted URLs and footer. For a single forwarded post, the relay prefers the verified reply’s photo or document. It keeps matching plain-text caption lines such as the post number and Malayalam title, plus the converted link and short label. Backup headings, Telegram invites and buttons are omitted. Albums, mixed posts and URL-only mode keep the links-only caption. Both terasharefile.com/s/ and www.diskwala.com/app/ are recognized. If a previous version skipped terasharefile.com posts, select Old posts → Scan all → Confirm once to rescan. This also queues other eligible unseen history. The relay prefers a direct reply containing one distinct DiskWala URL. For DiskWala inputs the URL path must change. If DW2DW sends a standalone message, a forwarded single post can also match by identical Telegram photo or document ID and identical first nonempty caption line (whitespace normalized, at least six letters or digits). Only newer messages in the same bot chat qualify. This is a heuristic. Avoid concurrent manual conversions and reused media with identical titles. If the bot reuploads media under a new ID, a direct reply is required. TeraBox always requires a direct reply. Edits are checked until TIMEOUT seconds. Unmatched responses, unsupported domains, unchanged URLs and incomplete conversions are held. The script cannot independently confirm file identity or ownership of a returned link.
 
 ## Trial before large imports
 
@@ -114,26 +114,21 @@ Start the new TeraBox converter from the signed-in user account before resuming.
 
 Stop the old process. Keep .env and data/ private and in place. Copy the new project files including account.py. Run `python -m pip install -r requirements.txt` in the existing virtual environment. Confirm OWNER_ID matches the Telegram user session before restarting. A different saved account is blocked at startup.
 
-## v6 • Large channels and live priority
+## Large channels and live priority
 
-Stop the old worker and back up the entire private data directory first. Update the code, keep your existing .env and data directory, then restart one worker. The schema upgrades automatically. Existing jobs remain in the history queue. The first scan of each upgraded route snapshots unseen messages as history and monitors subsequent messages as live. Rollback requires restoring the backup.
+Select **Manage routes → route → Old posts** for progress, history controls and retries. To import a specific range only, start with Newest only, then select Choose ID range. Enter the first message ID, tap Next number, enter the last ID and tap Apply. Both bounds are included. Deleted IDs leave gaps. Choose whole albums. A new scan range keeps pending work from earlier scans unless you stop history first.
 
-To process everything, send `/add @source @destination all`. For a bounded import, use `/add @source @destination new` followed by `/history 1 100 2600` with your actual route and message IDs. IDs are the final numbers of Telegram post links. Both ends are included. Deleted IDs leave gaps. Select complete albums because a boundary that cuts an adjacent album excludes it.
-
-| Dashboard command | Result |
+| Button | Result |
 |---|---|
-| /progress 1 | Show ID coverage, scanned and ignored groups, publication ratio and states for the current range. Includes refresh, retry, interval and stop buttons. |
-| /hpause 1 | Pause history discovery and delivery while live processing continues |
-| /hresume 1 | Resume history |
-| /hstop 1 confirm | Stop pending history for this route. A later history scan can requeue stopped jobs. |
-| /history 1 | Rescan through the live cursor, retaining delivery records |
-| /history 1 100 2600 | Set a new historical scan range. Already queued jobs outside the range remain unless you stop history first. |
-| /retryfailed 1 | Reset all failed conversions on this route, excluding uncertain deliveries |
-| /schedule 1 60 | Apply a 60-second interval to both queues |
+| Refresh | Recalculate scan and publishing progress |
+| Pause history / Resume history | Control historical work while live monitoring continues |
+| Stop → Confirm | Stop pending history. A later history scan can requeue stopped jobs. |
+| Scan all → Confirm | Rescan through the live cursor while retaining delivery records |
+| Retry failed | Reset failed conversions on the route, excluding uncertain deliveries |
 
 A scan reads up to 100 live and 100 historical messages per route. The worker gives live posts the next available slot, reserving one turn for eligible history after four live attempts. Conversion already in progress is never interrupted. Schedules, converter latency and Telegram flood waits still apply. Scan percentage measures the ID range covered, while publication percentage uses eligible jobs discovered in the selected range. A completed scan can still have pending deliveries.
 
-Transient conversion failures retry after 60, 120 and 240 seconds at the earliest. Check Held jobs after retries run out. A delivery timeout goes to review immediately. Check the destination before using /retry JOB or /skip JOB. Missing source posts or incomplete albums are retired before processing. In addition, a rolling audit checks up to 100 indexed source message IDs per enabled route about every five minutes. Missing posts retain their deduplication record. No destination posts are deleted. The audit does not monitor manual deletions at the destination.
+Transient conversion failures retry after 60, 120 and 240 seconds at the earliest. Check All queues → Held after retries run out. A delivery timeout goes to review immediately. Check the destination before selecting Retry or Skip. Missing source posts or incomplete albums are retired before processing. In addition, a rolling audit checks up to 100 indexed source message IDs per enabled route about every five minutes. Missing posts retain their deduplication record. No destination posts are deleted. The audit does not monitor manual deletions at the destination.
 
 ### Multiple converter bots
 

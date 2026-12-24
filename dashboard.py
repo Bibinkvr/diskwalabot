@@ -68,7 +68,111 @@ class Dashboard:
 
     def ask(self, action, prompt, back):
         self.pending = (time.monotonic() + 300, action)
-        return prompt + "\n\nSend a message within five minutes.", [[b("Cancel", back)]]
+        self.form_token = secrets.token_hex(5)
+        self.value = ""
+        self.prompt = prompt
+        self.back = back
+        return self.form()
+
+    def form(self, error=""):
+        action = self.pending[1].split()[0]
+        rows = []
+
+        def key(label, code):
+            return b(label, f"field {self.form_token} {code}")
+
+        if action in ("source", "destination"):
+            rows.append([key("Choose from my channels", "pick0")])
+        if action in ("first", "range", "limits", "speed", "window", "shared"):
+            rows.extend(
+                [[key(n, n) for n in digits] for digits in ("123", "456", "789")]
+            )
+            rows.append([key("⌫", "erase"), key("0", "0"), key("Clear", "reset")])
+            if action in ("range", "limits"):
+                rows.append([key("Next number", "space")])
+            if action in ("window", "speed"):
+                symbol = "-" if action == "window" else ","
+                rows.append([key(":", ":"), key(symbol, symbol)])
+            rows.append([key("✓ Apply", "apply")])
+        rows.append([b("Cancel", self.back)])
+        return self.prompt + "\n" + (
+            self.value + " ▏" if self.value else ""
+        ) + "\n" + error + "\nExpires in five minutes.", rows
+
+    async def field(self, cmd):
+        _, token, key = cmd.split()
+        if (
+            not self.pending
+            or token != self.form_token
+            or time.monotonic() > self.pending[0]
+        ):
+            return self.page("This input expired. Open the setting again.", [])
+        action = self.pending[1]
+        if key.startswith("pick"):
+            page = int(key[4:])
+            dialogs = [
+                d
+                for d in await self.user.get_dialogs()
+                if d.is_channel and not getattr(d.entity, "noforwards", False)
+            ]
+            if action.startswith("destination"):
+                dialogs = [
+                    d
+                    for d in dialogs
+                    if d.id != int(action.split()[1])
+                    and (
+                        not getattr(d.entity, "broadcast", False)
+                        or getattr(d.entity, "creator", False)
+                        or getattr(
+                            getattr(d.entity, "admin_rights", None),
+                            "post_messages",
+                            False,
+                        )
+                    )
+                ]
+            prefix = "field " + token + " "
+            rows = [
+                [b(f"{d.name[:26]} · {d.id}", prefix + "id" + str(d.id))]
+                for d in dialogs[page * 7 : page * 7 + 7]
+            ]
+            navrow = []
+            if page:
+                navrow.append(b("‹ Previous", prefix + f"pick{page - 1}"))
+            if (page + 1) * 7 < len(dialogs):
+                navrow.append(b("Next ›", prefix + f"pick{page + 1}"))
+            if navrow:
+                rows.append(navrow)
+            rows.append([b("Cancel", self.back)])
+            return (
+                "Choose a channel or send its ID."
+                if dialogs
+                else "No eligible channels found. Send the channel ID or username."
+            ), rows
+        if key.startswith("id"):
+            value = str(int(key[2:]))
+        elif key == "apply":
+            value = self.value.strip()
+        else:
+            if key == "erase":
+                self.value = self.value[:-1]
+            elif key == "reset":
+                self.value = ""
+            elif key == "space":
+                self.value = self.value.rstrip() + " "
+            elif len(key) == 1 and key in "0123456789:-," and len(self.value) < 100:
+                self.value += key
+            return self.form()
+        if not value:
+            return self.form("Enter a value first.")
+        try:
+            result = await self.input(action, value)
+        except ValueError:
+            return self.form("Check the value and try again.")
+        if self.pending and self.pending[1] == action:
+            self.pending = None
+        if isinstance(result, tuple):
+            return result
+        return await self.handle(result, True, True)
 
     def verify(self, action, text, back):
         token = secrets.token_hex(6)
@@ -138,7 +242,7 @@ class Dashboard:
             src = await self.channel(self.user, value)
             return self.ask(
                 f"destination {src}",
-                "Send the destination @name or numeric channel ID.",
+                "Choose the destination below or send its @name or ID.",
                 "routes",
             )
         if op == "destination":
@@ -237,37 +341,28 @@ class Dashboard:
 
     async def handle(self, cmd, callback, online):
         db = self.db
-        if not callback and self.pending and not cmd.startswith("/"):
-            expiry, action = self.pending
-            self.pending = None
-            if time.monotonic() > expiry or not cmd:
-                return self.page("Input expired.", [])
-            result = await self.input(action, cmd)
-            if isinstance(result, tuple):
-                return result
-            cmd = result
-        elif not callback and not cmd.startswith("/"):
-            return None
+        if callback and cmd.startswith("field "):
+            return await self.field(cmd)
+        if not callback:
+            if self.pending and not cmd.startswith("/"):
+                expiry, action = self.pending
+                if time.monotonic() > expiry or not cmd:
+                    self.pending = None
+                    return self.page("Input expired.", [])
+                try:
+                    result = await self.input(action, cmd)
+                except ValueError:
+                    return self.form("Check the value and try again.")
+                if isinstance(result, tuple):
+                    if self.pending and self.pending[1] == action:
+                        self.pending = None
+                    return result
+                cmd = result
+            else:
+                cmd = "home"
         self.pending = None
-        if cmd == "/start":
-            cmd = "home"
-        if cmd == "/list_chats":
-            cmd = "chats"
-        if cmd.startswith(("/set_limit ", "/add_filter ")):
-            op, scope, raw = cmd.split(maxsplit=2)
-            rid = 0 if scope == "global" else int(scope)
-            cmd = await self.input(
-                ("limits" if op == "/set_limit" else "remove") + f" {rid}", raw
-            )
         if cmd.startswith("/"):
-            if not online:
-                return self.page(
-                    "Connect your account first.", [[b("Account", "account")]]
-                )
-            return self.page(
-                await self.command(self.user, db, cmd),
-                [[b("Routes", "routes"), b("Queues", "queue")]],
-            )
+            cmd = "home"
         op, *args = cmd.split()
         if op in {
             "archiveconfirmed",
@@ -499,7 +594,7 @@ class Dashboard:
                     rows.append(
                         [
                             b(f"Retry {j['id']}", f"confirm retry {j['id']}"),
-                            b("Skip", f"confirm skip {j['id']}"),
+                            b(f"Skip {j['id']}", f"confirm skip {j['id']}"),
                         ]
                     )
             rows.append(
@@ -530,10 +625,10 @@ class Dashboard:
             "custom",
         ):
             prompts = {
-                "source": "Send source @name or -100 ID.",
+                "source": "Choose the source below or send its @name or -100 ID.",
                 "bulk": "One pair per line, up to 30. Send source destination [first ID]. Without an ID a new route starts at newest.",
                 "begin": "Send first message ID.",
-                "range": "Send inclusive start and end IDs separated by a space.",
+                "range": "Enter the start ID, tap Next number, then enter the end ID. Both are included.",
                 "editpool": "Send trusted bot usernames separated by commas.",
                 "append": "Send a trusted bot username.",
                 "remove": "Send literal text to remove from captions.",
@@ -541,9 +636,13 @@ class Dashboard:
                 "footer": "Send a footer or - to clear.",
                 "speed": "Send seconds or daily slots such as 09:00,18:30.",
                 "window": "Send HH:MM-HH:MM, including overnight windows, or - for all day.",
-                "custom": "Send conversion and forwarding limits separated by a space. Use 0 for unlimited. Maximum 1000 each.",
+                "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for unlimited. Maximum 1000 each.",
             }
-            return self.ask(cmd.replace("custom ", "limits "), prompts[op], "home")
+            return self.ask(
+                cmd.replace("custom ", "limits ").replace("begin ", "first "),
+                prompts[op],
+                "home",
+            )
         if op == "create":
             note = await self.command(self.user, db, "/add " + " ".join(args))
             return self.page(note, [[b("Manage routes", "routes")]])
@@ -595,6 +694,9 @@ class Dashboard:
                 ),
                 back,
             )
+        if op in ("clearheader", "clearfooter"):
+            await self.input(f"{op[5:]} {rid}", "-")
+            op = "filters"
         if op == "filters":
             rules = options(db, rid)
             source = (
@@ -604,6 +706,10 @@ class Dashboard:
             )
             rows = [
                 [b("Edit header", f"header {rid}"), b("Edit footer", f"footer {rid}")],
+                [
+                    b("Clear header", f"clearheader {rid}"),
+                    b("Clear footer", f"clearfooter {rid}"),
+                ],
                 [
                     b("＋ Removal text", f"remove {rid}"),
                     b("Clear filters", f"confirm filtersclear {rid}"),

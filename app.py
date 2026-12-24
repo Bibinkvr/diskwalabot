@@ -6,7 +6,7 @@ from getpass import getpass
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, types, utils
+from telethon import Button, TelegramClient, events, types, utils
 from telethon.errors import MessageNotModifiedError
 from telethon.sessions import MemorySession
 
@@ -124,7 +124,7 @@ async def command(client, db, cmd):
         elif len(args) == 2:
             lo, hi = 1, route["cursor"]
         else:
-            return "Use /history ROUTE [START END]"
+            return "Choose ID range and enter the first and last IDs."
         with db:
             start(db, rid, lo, hi)
         return f"Scanning IDs {lo}–{hi}. Existing queued posts remain."
@@ -258,7 +258,10 @@ async def main():
                 cmd = cmd or "/start"
                 if callback and cmd == "close":
                     ui.pending = ui.confirm = None
-                    await e.delete()
+                    await e.edit(
+                        "DiskWala Relay",
+                        buttons=[[Button.inline("Open dashboard", "home")]],
+                    )
                     return
                 if callback and cmd == "logout":
                     ui.pending = None
