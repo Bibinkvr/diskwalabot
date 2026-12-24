@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from backlog import migrate
 from controls import get, inside, local
+from dedup import install
 
 URL = re.compile(r"""https?://[^\s<>"'\u200b]+""", re.IGNORECASE)
 DOMAINS = {
@@ -124,6 +125,7 @@ def database(path):
     UPDATE jobs SET state='review',error='Delivery uncertain' WHERE state='sending';
     """)
     migrate(db)
+    install(db)
     return db
 
 

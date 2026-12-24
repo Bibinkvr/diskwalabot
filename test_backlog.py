@@ -14,7 +14,9 @@ from worker import pool, scan, tick
 
 class Source:
     def __init__(self, n):
-        self.posts = {i: msg(i) for i in range(1, n + 1)}
+        self.posts = {
+            i: msg(i, f"https://diskwala.com/app/source-{i}") for i in range(1, n + 1)
+        }
         self.send_message = AsyncMock()
 
     async def get_messages(self, src, ids=None, limit=None):
@@ -171,3 +173,8 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
             ["done", "review", "ready", "ready", "ready"],
         )
         self.assertEqual(self.route()["cursor"], 5)
+
+
+def unique_reply(client, provider, url, *args, **kwargs):
+    output = OUT + "-" + url.rsplit("/", 1)[-1]
+    return output, msg(2, output)

@@ -96,7 +96,7 @@ Stop the old process and back up the complete data directory and .env privately.
 | Manage routes | Add one source and destination, import pairs, list channel IDs, export pairs, or open a route. |
 | Connections | Check scan errors and cursors. Open a route and choose Check connection to fetch titles and check access. |
 | Statistics | Compare daily conversion and send counts against limits. Reset reporting totals independently of daily usage. |
-| All queues | Browse pending, cached, held and sent jobs. Check the destination before retrying uncertain deliveries. |
+| All queues | Browse pending, cached, held, sent, skipped and duplicate jobs. Deleted shows missing source posts. Check the destination before retrying uncertain deliveries. |
 | Convert all now | Prepare eligible pending posts before their posting time. Daily caps still apply. Stop preconversion from the main screen. |
 | Convert to limits | Prepare jobs ahead of schedule on routes with a conversion cap. Normal scheduled publishing continues elsewhere. |
 | Bulk limits / Posting time | Apply settings to every existing route. New routes retain the ordinary defaults. |
@@ -215,3 +215,12 @@ Transient conversion failures retry after 60, 120 and 240 seconds at the earlies
 ### Multiple converter bots
 
 The existing single-bot settings still work. To enable rotation, set DW_BOTS or TB_BOTS in .env to comma-separated usernames for that provider, then restart. For example, if both converters are configured for your account, use `TB_BOTS=TB2DW_2_LinkConverterBot,TB2DW_LinkConverterBot`. Use only trusted bots since each may receive the original post. Start each bot and verify its linked account before adding it. Round-robin positions persist separately per provider. Telegram flood waits pause the worker across all bots.
+
+
+## Duplicate prevention
+
+The relay checks source links before conversion and verified DiskWala links before saving results. It ignores common tracking parameters, www, protocol and trailing slashes. Different destinations have independent records. Mixed posts keep only fresh links. Fully duplicate jobs consume no new daily allowance, although two different source links can require converter requests to discover a matching result.
+
+Use **All queues → Duplicates → Recheck** after clearing or skipping an earlier unsent job. Rechecking still respects the index. Uncertain sends stay held for review. Confirm the destination before manually retrying. Removing a route retains fingerprints for sent and uncertain deliveries. A full database reset clears them.
+
+The index starts with jobs processed after upgrade. Older completed jobs retain message and album protection, but their links cannot be recovered from cleared payloads. Deleting a Telegram destination post does not automatically clear its fingerprint.

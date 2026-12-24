@@ -10,7 +10,7 @@ from app import command
 from controls import set_limits
 from core import database, ingest
 from delivery import BotAccessRequired, ProtectedSource, Publisher, channel
-from test_backlog import Source
+from test_backlog import Source, unique_reply
 from test_relay import OUT, msg
 from worker import scan, tick
 
@@ -127,7 +127,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         await scan_all()
         now = time.time()
         with (
-            patch("worker.convert", return_value=(OUT, msg(2, OUT))) as converter,
+            patch("worker.convert", side_effect=unique_reply) as converter,
             patch("time.time", return_value=now) as clock,
         ):
             for _ in range(85):
@@ -167,7 +167,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             set_limits(self.db, 2, 4, 0)
         for route in self.db.execute("SELECT * FROM routes").fetchall():
             await scan(client, self.db, route)
-        with patch("worker.convert", return_value=(OUT, msg(2, OUT))):
+        with patch("worker.convert", side_effect=unique_reply):
             for _ in range(8):
                 await tick(client, self.db, pub)
         targets = [c.args[0] for c in pub.send_message.await_args_list]

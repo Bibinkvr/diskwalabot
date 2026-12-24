@@ -15,8 +15,7 @@ import app
 from controls import get, names, options, put
 from core import database
 from dashboard import Dashboard
-from test_backlog import Source
-from test_relay import OUT, msg
+from test_backlog import Source, unique_reply
 from worker import scan, tick
 
 
@@ -52,6 +51,13 @@ class Buttons(unittest.IsolatedAsyncioTestCase):
     def job(self, i=1):
         return self.db.execute("SELECT * FROM jobs WHERE id=?", (i,)).fetchone()
 
+    async def test_duplicate_filters(self):
+        self.db.execute("UPDATE jobs SET state='duplicate' WHERE id=1")
+        await self.tap("📋 All queues", "Skipped", "Deleted", "Duplicates")
+        self.assertIn("Duplicates • 1", self.text)
+        await self.tap("Recheck 1")
+        self.assertEqual(self.job()["state"], "ready")
+
     async def test_pagination_and_retry_skip(self):
         self.db.execute("UPDATE jobs SET state='failed' WHERE id IN (1,8)")
         await self.tap("📋 All queues")
@@ -80,7 +86,7 @@ class Buttons(unittest.IsolatedAsyncioTestCase):
         self.db.execute("UPDATE routes SET due=?", (time.time() + 1000,))
         await self.tap("⚡ Convert all now")
         self.assertEqual(get(self.db, "batch"), 1)
-        with patch("worker.convert", return_value=(OUT, msg(10, OUT))):
+        with patch("worker.convert", side_effect=unique_reply):
             await tick(self.member, self.db, self.publisher)
             self.assertTrue(self.job()["payload"])
             self.publisher.send_message.assert_not_awaited()

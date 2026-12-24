@@ -34,7 +34,8 @@ flowchart TD
 
 - Owner-only inline dashboard with independent channel routes
 - Live posts, historical imports, albums and caption filters
-- Scheduled publishing, daily limits, duplicate checks and restart recovery
+- Scheduled publishing, daily limits and restart recovery
+- Per-destination link checks across sources and albums. Open **All queues → Duplicates** to review skips.
 
 ## Quick start
 

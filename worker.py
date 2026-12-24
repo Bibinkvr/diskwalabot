@@ -16,7 +16,18 @@ from controls import (
     put,
     reset_day,
 )
-from core import accepted, choose, converted_caption, ingest, links, next_time, render
+from core import (
+    URL,
+    accepted,
+    choose,
+    converted_caption,
+    ingest,
+    kind,
+    links,
+    next_time,
+    render,
+)
+from dedup import available, fingerprint, reserve, skip_duplicate
 from delivery import BotAccessRequired, ProtectedSource, resolve
 
 ZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
@@ -202,13 +213,24 @@ async def publish(client, db, job, publisher):
     outputs = []
     forward = os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
     reply = None
+    pairs = []
     if job["payload"]:
         data = json.loads(job["payload"])
         if data["urls"] != list(urls):
             raise SourceChanged()
-        outputs = data["body"]
+        saved = data["body"]
+        # Older cached jobs have one output per source link.
+        sources = data.get("sources", data["urls"])
+        if len(saved) != len(sources):
+            raise SourceChanged()
+        pairs = list(zip(sources, saved))
     else:
+        seen = set()
         for url, provider in urls.items():
+            key = fingerprint(url)
+            if key in seen or not available(db, job, key):
+                continue
+            seen.add(key)
             if get(db, "paused"):
                 return
             entries = names(db, provider, pool(provider))
@@ -230,9 +252,9 @@ async def publish(client, db, job, publisher):
                 ):
                     if attempt + 1 == len(entries):
                         raise
-            if result in urls or result in outputs:
+            if result in urls:
                 raise NoVerifiedReply()
-            outputs.append(result)
+            pairs.append((url, result))
     media = [
         m.media
         for m in messages
@@ -251,9 +273,14 @@ async def publish(client, db, job, publisher):
         for m in messages
     ):
         raise SourceChanged()
-    if forward and reply is not None:
-        outputs = [
-            converted_caption(messages[0].raw_text or "", reply.raw_text or "", result)
+    if forward and reply is not None and pairs:
+        pairs = [
+            (
+                pairs[0][0],
+                converted_caption(
+                    messages[0].raw_text or "", reply.raw_text or "", result
+                ),
+            )
         ]
         if isinstance(
             reply.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
@@ -286,7 +313,29 @@ async def publish(client, db, job, publisher):
                 return
             if not can_convert(current):
                 return
-            data = json.dumps({"urls": list(urls), "body": outputs})
+        # Lock before rechecking so separate source routes cannot both claim a link.
+        if not db.execute(
+            "UPDATE jobs SET error='' WHERE id=? AND state IN ('ready','failed') AND payload=?",
+            (job["job"], job["payload"]),
+        ).rowcount:
+            return
+        sources = []
+        claimed = set()
+        for source, body in pairs:
+            results = [url for url in URL.findall(body) if kind(url) == "dw"]
+            if len(results) != 1:
+                raise SourceChanged()
+            keys = {fingerprint(source), fingerprint(results[0])}
+            if keys & claimed or not reserve(db, job, keys):
+                continue
+            claimed.update(keys)
+            sources.append(source)
+            outputs.append(body)
+        if not outputs:
+            skip_duplicate(db, job)
+            return
+        if not job["payload"]:
+            data = json.dumps({"urls": list(urls), "sources": sources, "body": outputs})
             if not db.execute(
                 "UPDATE jobs SET payload=?,state='ready',error='',retry_at=0 WHERE id=? AND state IN ('ready','failed')",
                 (data, job["job"]),

@@ -612,11 +612,28 @@ class Dashboard:
                 ],
                 "routes",
             )
+        if op == "recheck":
+            with db:
+                changed = db.execute(
+                    """UPDATE jobs SET state='ready',error='',attempts=0,retry_at=0
+                       WHERE id=? AND state='duplicate' AND missing=0""",
+                    (rid,),
+                ).rowcount
+            return self.page(
+                "Queued for another duplicate check. Existing deliveries stay blocked."
+                if changed
+                else "This job is no longer available for rechecking.",
+                [],
+                "queue",
+            )
         if op == "queue":
             scope = int(args[1]) if len(args) > 1 else 0
             status = args[2] if len(args) > 2 else "pending"
             clause = {
-                "pending": "state NOT IN ('done','deleted','skipped','stopped','protected')",
+                "pending": "state NOT IN ('done','deleted','skipped','stopped','protected','duplicate')",
+                "duplicates": "state='duplicate'",
+                "skipped": "state='skipped'",
+                "deleted": "missing=1",
                 "held": "state IN ('review','failed','protected')",
                 "sent": "state='done'",
                 "cached": "payload!='' AND state='ready'",
@@ -633,7 +650,11 @@ class Dashboard:
                 [
                     b(k.title(), f"queue 0 {scope} {k}")
                     for k in ("pending", "held", "cached", "sent")
-                ]
+                ],
+                [
+                    b(k.title(), f"queue 0 {scope} {k}")
+                    for k in ("duplicates", "skipped", "deleted")
+                ],
             ]
             for j in db.execute(
                 "SELECT *"
@@ -651,6 +672,8 @@ class Dashboard:
                 lines.append(
                     f"Job {j['id']} • #{j['route']} • {j['tag']} • {state} {j['error']}"
                 )
+                if state == "duplicate" and not j["missing"]:
+                    rows.append([b(f"Recheck {j['id']}", f"recheck {j['id']}")])
                 if state in ("failed", "review") and not j["missing"]:
                     rows.append(
                         [
@@ -1081,6 +1104,7 @@ class Dashboard:
                             "DELETE FROM settings WHERE (key LIKE 'format:%' AND key!='format:0') OR key LIKE 'history-stop:%' OR key LIKE 'source:%'"
                         )
                     if op == "wipe":
+                        db.execute("DELETE FROM link_index")
                         db.execute("DELETE FROM settings")
                         for key, val in (("last", 0), ("burst", 0), ("paused", 1)):
                             put(db, key, val)
