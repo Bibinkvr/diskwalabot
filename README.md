@@ -2,15 +2,22 @@
 
 Convert DiskWala and TeraBox links into DiskWala links and publish posts to their mapped Telegram channels.
 
+## Source to destination flow
+
 ```mermaid
 flowchart TD
-    A[Source channel] --> B{Link type}
-    B -->|DiskWala| C["@DW2DW_LinkConverterBot"]
-    B -->|TeraBox| D["@TB2DW_2_LinkConverterBot"]
-    C --> E{All links verified?}
-    D --> E
-    E -->|Yes| F[Publish to mapped channel]
-    E -->|No| G[Retry or hold for review]
+    A[Source A] -->|Route 1| Q[Queue post with route ID]
+    B[Source B] -->|Route 2| Q
+    Q --> L{Link type}
+    L -->|DiskWala| DW["@DW2DW_LinkConverterBot"]
+    L -->|TeraBox| TB["@TB2DW_2_LinkConverterBot"]
+    DW --> V{All links converted and verified?}
+    TB --> V
+    V -->|No| H[Retry or hold for review]
+    V -->|Yes| S[Apply caption and posting schedule]
+    S --> R{Saved route ID}
+    R -->|Route 1| DA[Destination A]
+    R -->|Route 2| DB[Destination B]
 ```
 
 ## Features
