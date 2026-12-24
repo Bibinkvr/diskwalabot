@@ -36,6 +36,8 @@ def msg(i, text=DW, album=None, reply=None):
 
 class Relay(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.publisher = AsyncMock()
+        self.publisher.prepare.side_effect = lambda user, media: media
         self.db = database(":memory:")
         self.db.executemany(
             "INSERT INTO routes(src,dst) VALUES(?,?)", [(-1, -5), (-2, -6), (-1, -7)]
@@ -96,8 +98,8 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             m.media = types.MessageMediaPhoto()
         ingest(self.db, 1, batch, 100)
         self.client.get_messages.return_value = batch
-        await tick(self.client, self.db)
-        self.client.send_file.assert_awaited_once_with(
+        await tick(self.client, self.db, self.publisher)
+        self.publisher.send_file.assert_awaited_once_with(
             -5, [m.media for m in batch], caption=OUT, parse_mode=None
         )
 
@@ -108,8 +110,8 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         await command(self.client, self.db, "/header 1 Hello")
         await command(self.client, self.db, "/footer 1 Bye")
         for _ in range(4):
-            await tick(self.client, self.db)
-        calls = self.client.send_message.await_args_list
+            await tick(self.client, self.db, self.publisher)
+        calls = self.publisher.send_message.await_args_list
         self.assertEqual(
             [c.args for c in calls],
             [(-5, "Hello\n\n" + OUT + "\n\nBye"), (-6, OUT), (-7, OUT)],
@@ -118,7 +120,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
     @patch("worker.convert", side_effect=TimeoutError)
     async def test_fail_closed(self, mock):
         ingest(self.db, 1, [msg(1)], 100)
-        await tick(self.client, self.db)
+        await tick(self.client, self.db, self.publisher)
         self.client.send_message.assert_not_awaited()
         self.assertIn("retrying", counts(self.db))
         await command(self.client, self.db, "/retry 1")
@@ -163,7 +165,7 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         batch = [msg(1, DW + " " + TB)]
         ingest(self.db, 1, batch, 100)
         self.client.get_messages.return_value = batch
-        await tick(self.client, self.db)
+        await tick(self.client, self.db, self.publisher)
         self.assertEqual([c.args[1] for c in mock.await_args_list], ["dw", "tb"])
         self.client.send_message.assert_not_awaited()
 
@@ -180,14 +182,18 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             [msg(21, second, reply=12)],
         ]
         with patch("worker.asyncio.sleep", new=AsyncMock()):
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
         self.assertEqual(
             [c.args[0] for c in self.client.get_entity.await_args_list],
             ["DW2DW_LinkConverterBot", "TB2DW_2_LinkConverterBot"],
         )
         self.assertEqual(
             [c.args for c in self.client.send_message.await_args_list],
-            [(dw, DW), (tb, TB), (-5, OUT + "\n" + second)],
+            [(dw, DW), (tb, TB)],
+        )
+
+        self.publisher.send_message.assert_awaited_once_with(
+            -5, OUT + "\n" + second, parse_mode=None, link_preview=False
         )
 
     async def test_terasharefile_photo_reply(self):
@@ -211,13 +217,13 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             [msg(46, OUT, reply=41), reply],
         ]
         with patch("worker.asyncio.sleep", new=AsyncMock()):
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
         self.client.get_entity.assert_awaited_once_with("TB2DW_2_LinkConverterBot")
         self.client.forward_messages.assert_awaited_once_with(bot, source)
-        self.client.send_file.assert_awaited_once_with(
+        self.publisher.send_file.assert_awaited_once_with(
             -5, reply.media, caption=expected, parse_mode=None
         )
-        self.assertIs(self.client.send_file.await_args.args[1], reply.media)
+        self.assertIs(self.publisher.send_file.await_args.args[1], reply.media)
 
     async def test_disk_photo_without_reply_header(self):
         original = "https://www.diskwala.com/app/old123"
@@ -241,9 +247,9 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.client.forward_messages.return_value = NS(id=10)
         self.client.get_messages.side_effect = [[source], [msg(11, OUT), reply]]
         with patch("worker.asyncio.sleep", new=AsyncMock()):
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
         self.client.get_entity.assert_awaited_once_with("DW2DW_LinkConverterBot")
-        self.client.send_file.assert_awaited_once_with(
+        self.publisher.send_file.assert_awaited_once_with(
             -5, reply.media, caption=intro + "\nDiskwala\n📥" + output, parse_mode=None
         )
 

@@ -14,6 +14,9 @@ from worker import StorageFull, scan, tick
 
 class DashboardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.publisher = AsyncMock()
+        self.publisher.get_entity.return_value = NS(title="Destination")
+        self.publisher.prepare.side_effect = lambda user, media: media
         self.db = database(":memory:")
         self.addCleanup(self.db.close)
         self.client = Source(3)
@@ -25,7 +28,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         async def channel(client, value, destination=False):
             return int(value)
 
-        self.ui = Dashboard(self.db, self.client, command, channel)
+        self.ui = Dashboard(self.db, self.client, command, channel, bot=self.publisher)
         with self.db:
             self.db.execute("INSERT INTO routes(src,dst,cursor) VALUES(-1,-2,0)")
 
@@ -120,17 +123,17 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await self.click("remove 0")
         await self.reply("diskwala")
         with patch("worker.convert", return_value=(OUT, msg(8, OUT))) as send:
-            await tick(self.client, self.db)
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(self.r()["converted"], 1)
-            self.client.send_message.assert_not_awaited()
+            self.publisher.send_message.assert_not_awaited()
             await self.click("flipf 1")
-            await tick(self.client, self.db)
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(self.r()["published"], 1)
             self.assertEqual(send.await_count, 1)
             self.assertEqual(
-                self.client.send_message.await_args.args[1],
+                self.publisher.send_message.await_args.args[1],
                 "Global\n\n" + OUT + "\n\nFooter",
             )
         with self.db:
@@ -141,10 +144,10 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await scan(self.client, self.db, self.r())
         with patch("worker.convert", side_effect=StorageFull()) as c:
             await self.click("toggle")
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
             c.assert_not_awaited()
             await self.click("toggle")
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(get(self.db, "storage"), 1)
             await self.click("storage")
             self.assertFalse(get(self.db, "storage"))
@@ -152,7 +155,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_skip_expired_slot(self):
         with self.db:
             self.db.execute("UPDATE routes SET schedule='17:00',due=1")
-        await tick(self.client, self.db)
+        await tick(self.client, self.db, self.publisher)
         self.assertEqual(self.r()["published"], 0)
 
     async def test_windows(self):
@@ -173,17 +176,21 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 title=str(i),
                 photo=types.ChatPhotoEmpty(),
                 date=None,
-                creator=True,
+                creator=False,
                 broadcast=True,
+                admin_rights=types.ChatAdminRights(post_messages=True)
+                if i == 4
+                else None,
             )
             for i in (3, 4)
         ]
-        attrs.side_effect = channels
+        attrs.return_value = channels[0]
+        self.publisher.get_entity.return_value = channels[1]
         self.client.get_entity = attrs
         await self.click("source")
         await self.reply("-1000000000003")
         _, rows = await self.reply("-1000000000004")
-        await self.click(rows[0][1].data.decode())
+        await self.click(rows[0][0].data.decode())
         self.assertEqual(self.ui.route(2)["hi"], 3)
 
     async def test_duplicate_process_guard(self):
@@ -256,12 +263,12 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "worker.convert", side_effect=[ValueError(), (OUT, msg(5, OUT))]
         ) as convert:
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(
                 [c.kwargs["name"] for c in convert.await_args_list],
                 ["FirstBot", "SecondBot"],
             )
-            self.client.send_message.assert_awaited_once()
+            self.publisher.send_message.assert_awaited_once()
 
     async def test_shared_source_cap(self):
         with self.db:
@@ -271,12 +278,12 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await self.click("shared 1")
         await self.reply("1")
         with patch("worker.convert", return_value=(OUT, msg(8, OUT))) as convert:
-            await tick(self.client, self.db)
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(convert.await_count, 1)
             await self.click("shared 2")
             await self.reply("0")
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(convert.await_count, 2)
 
     async def tap(self, rows, *labels):
@@ -370,3 +377,13 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         text, _ = await self.ui.handle(old, True, True)
         self.assertIn("expired", text)
         self.assertEqual(self.r()["schedule"], "30")
+
+    async def test_all_sources_button(self):
+        await self.ui.bulk("-3 -4")
+        self.assertEqual(self.ui.route(2)["hi"], 3)
+        with self.db:
+            self.db.execute("UPDATE routes SET initialized=1,cursor=3,hi=0,pos=0")
+            self.db.execute("UPDATE routes SET paused=1 WHERE id=2")
+        await self.tap(await self.click("routes"), "Scan all sources", "Confirm")
+        self.assertEqual(self.r()["hi"], 3)
+        self.assertEqual(self.ui.route(2)["hi"], 0)

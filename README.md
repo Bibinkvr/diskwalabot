@@ -2,11 +2,16 @@
 
 Convert DiskWala and TeraBox links into DiskWala links and publish posts to their mapped Telegram channels.
 
+| Channel | Required access |
+|---|---|
+| Source | Your signed-in account can read posts as a member. The bot does not need to join. |
+| Destination | Add the dashboard bot as an admin with **Post Messages**. Your user account needs no posting rights. |
+
 ## Source to destination flow
 
 ```mermaid
 flowchart TD
-    A[Source A] -->|Route 1| Q[Queue post with route ID]
+    A[Source A] -->|Route 1| Q[User account queues old and new posts]
     B[Source B] -->|Route 2| Q
     Q --> L{Link type}
     L -->|DiskWala| DW["@DW2DW_LinkConverterBot"]
@@ -15,7 +20,7 @@ flowchart TD
     TB --> V
     V -->|No| H[Retry or hold for review]
     V -->|Yes| S[Apply caption and posting schedule]
-    S --> R{Saved route ID}
+    S --> R{Bot publishes by route ID}
     R -->|Route 1| DA[Destination A]
     R -->|Route 2| DB[Destination B]
 ```
@@ -40,7 +45,9 @@ chmod 600 .env
 
 1. Set `API_ID` and `API_HASH` from [Telegram](https://my.telegram.org/apps), `BOT_TOKEN` from [BotFather](https://t.me/BotFather) and `OWNER_ID` to your numeric Telegram ID.
 2. Start both converter bots and run `python app.py`.
-3. Open your dashboard bot. Tap **Connect account**, then **Manage routes → Add route**.
+3. Tap **Connect account → Manage routes → Add route → All history + live**. For existing routes, tap **Manage routes → Scan all sources → Confirm**.
+
+**Daily limit** — Up to 40 successful post conversions across all routes per instance. The queue keeps growing after the limit and resumes converting at midnight in `Asia/Kolkata` by default. Protected posts are skipped.
 
 **Privacy** — Single-link posts go to external converters in full by default. Set `FORWARD_POST=0` to send only URLs. Keep login codes and passwords out of chat.
 

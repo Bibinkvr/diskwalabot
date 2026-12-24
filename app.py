@@ -1,13 +1,13 @@
 import asyncio
-from contextlib import suppress
 import os
 import sys
 import time
+from contextlib import suppress
 from getpass import getpass
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telethon import Button, TelegramClient, events, types, utils
+from telethon import Button, TelegramClient, events
 from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, RPCError
 from telethon.sessions import MemorySession
 
@@ -19,6 +19,7 @@ from clones import Clones
 from controls import get, put
 from core import URL, database, kind, next_time
 from dashboard import Dashboard
+from delivery import Publisher, channel
 from runtime import SessionStore, acquire
 from worker import ZONE, run
 
@@ -57,47 +58,13 @@ async def login(client):
     )
 
 
-async def channel(client, name, destination=False):
-    target = int(name) if name.lstrip("-").isdigit() else name
-    try:
-        entity = await client.get_entity(target)
-    except ValueError:
-        await client.get_dialogs()
-        entity = await client.get_entity(target)
-    if not isinstance(entity, types.Channel):
-        raise PermissionError("Target must be a Telegram channel or supergroup.")
-    if entity.noforwards:
-        label = "Destination" if destination else "Source"
-        raise PermissionError(
-            f"{label} channel has Telegram content protection (no-forwards) enabled."
-        )
-    if destination:
-        if entity.broadcast and not (
-            entity.creator or getattr(entity.admin_rights, "post_messages", False)
-        ):
-            raise PermissionError(
-                "Admin permission required in the destination channel. "
-                "Make your Telegram account an admin with 'Post Messages' permission and try again."
-            )
-        if not entity.broadcast and not (entity.creator or entity.admin_rights):
-            banned = getattr(entity, "banned_rights", None) or getattr(
-                entity, "default_banned_rights", None
-            )
-            if banned and getattr(banned, "send_messages", False):
-                raise PermissionError(
-                    "Permission required in the destination group. "
-                    "Allow your Telegram account to send messages and try again."
-                )
-    return utils.get_peer_id(entity)
-
-
-async def command(client, db, cmd):
+async def command(client, db, cmd, *, bot=None):
     args = cmd.split()
     action = args[0]
     if action == "/add":
         _, src, dst, mode = args
         s = await channel(client, src)
-        d = await channel(client, dst, True)
+        d = await channel(bot, dst, True)
         if (
             s == d
             or db.execute(
@@ -233,7 +200,7 @@ async def main():
     clones = None if os.getenv("RELAY_CHILD") else Clones()
     if clones:
         await clones.restore()
-    ui = Dashboard(db, user, command, channel, clones)
+    ui = Dashboard(db, user, command, channel, clones,bot=admin)
     with db:
         put(db, "busy", 0)
 
@@ -243,7 +210,7 @@ async def main():
             await check_owner(user, OWNER)
             sessions.save(user)
             await user.get_dialogs()
-            worker = asyncio.create_task(run(user, db))
+            worker = asyncio.create_task(run(user, db, Publisher(admin)))
 
     if await user.is_user_authorized():
         await activate()

@@ -6,8 +6,19 @@ import time
 from telethon import errors, types
 
 from backlog import failure, initialize, mark_missing, reconcile, rotate
-from controls import can_convert, can_send, clean, get, names, put, reset_day
+from controls import (
+    DAILY_CAP,
+    can_convert,
+    can_send,
+    clean,
+    daily_used,
+    get,
+    names,
+    put,
+    reset_day,
+)
 from core import accepted, choose, converted_caption, ingest, links, next_time, render
+from delivery import BotAccessRequired, ProtectedSource, resolve
 
 ZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 BOTS = {
@@ -167,12 +178,20 @@ async def scan(client, db, route):
         db.execute("UPDATE routes SET error='' WHERE id=?", (route["id"],))
 
 
-async def publish(client, db, job):
+async def publish(client, db, job, publisher):
+    await publisher.check(client, job["src"], job["dst"])
     ids = list(map(int, job["ids"].split(",")))
     messages = await client.get_messages(job["src"], ids=ids)
     if len(messages) == len(ids) and any(m is None for m in messages):
         with db:
             mark_missing(db, job["job"])
+        return
+    if any(m and m.noforwards for m in messages):
+        with db:
+            db.execute(
+                "UPDATE jobs SET state='protected',error='Forwarding disabled',payload='',retry_at=0 WHERE id=?",
+                (job["job"],),
+            )
         return
     if len(messages) != len(ids) or any(
         not m or m.id != i or m.noforwards for m, i in zip(messages, ids)
@@ -266,7 +285,7 @@ async def publish(client, db, job):
                 >= cap
             ):
                 return
-            if not can_convert(current):
+            if not can_convert(current) or daily_used(db) >= DAILY_CAP:
                 return
             data = json.dumps({"urls": list(urls), "body": outputs})
             if not db.execute(
@@ -275,6 +294,9 @@ async def publish(client, db, job):
             ).rowcount:
                 return
             db.execute(
+                "UPDATE daily_budget SET used=used+1 WHERE day=?", (current["day"],)
+            )
+            db.execute(
                 "UPDATE routes SET converted=converted+1 WHERE id=?", (job["id"],)
             )
         if not can_send(current, time.time()):
@@ -282,20 +304,34 @@ async def publish(client, db, job):
         text = render(current, clean(db, current, outputs))
         if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
             raise ValueError("Post too long")
+    if media:
+        await publisher.check(client, job["src"], job["dst"])
+        media = await publisher.prepare(client, media)
+    with db:
+        current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
+        if (
+            not current
+            or not can_send(current, time.time())
+            or get(db, "paused")
+            or (job["history"] and current["paused"])
+        ):
+            return
         if not db.execute(
             "UPDATE jobs SET state='sending' WHERE id=? AND state IN ('ready','failed')",
             (job["job"],),
         ).rowcount:
             return
     if media:
-        await client.send_file(
+        await publisher.send_file(
             job["dst"],
             media if len(media) > 1 else media[0],
             caption=text,
             parse_mode=None,
         )
     else:
-        await client.send_message(job["dst"], text, parse_mode=None, link_preview=False)
+        await publisher.send_message(
+            job["dst"], text, parse_mode=None, link_preview=False
+        )
     with db:
         db.execute(
             "UPDATE jobs SET state='done',error='',payload='',finished=? WHERE id=?",
@@ -307,7 +343,7 @@ async def publish(client, db, job):
         )
 
 
-async def tick(client, db):
+async def tick(client, db, publisher):
     now = time.time()
     with db:
         reset_day(db, now)
@@ -341,7 +377,13 @@ async def tick(client, db):
             (job["history"],),
         )
     try:
-        await publish(client, db, job)
+        await publish(client, db, job, publisher)
+    except (ProtectedSource, BotAccessRequired) as exc:
+        with db:
+            db.execute(
+                "UPDATE routes SET enabled=0,error=? WHERE id=?",
+                (type(exc).__name__, job["id"]),
+            )
     except StorageFull:
         with db:
             put(db, "storage", 1)
@@ -364,7 +406,7 @@ async def tick(client, db):
         )
 
 
-async def run(client, db):
+async def run(client, db, publisher):
     last_scan = last_audit = 0
     while True:
         wait = get(db, "wait_until") - time.time()
@@ -383,9 +425,16 @@ async def run(client, db):
                     if get(db, "paused"):
                         break
                     try:
+                        await resolve(client, route["src"])
                         await scan(client, db, route)
                         if time.time() - last_audit >= 300:
                             await reconcile(client, db, route)
+                    except ProtectedSource:
+                        with db:
+                            db.execute(
+                                "UPDATE routes SET enabled=0,error='ProtectedSource' WHERE id=?",
+                                (route["id"],),
+                            )
                     except errors.FloodWaitError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - isolate each job and expose only the error type
@@ -397,7 +446,7 @@ async def run(client, db):
                 last_scan = time.time()
                 if last_scan - last_audit >= 300:
                     last_audit = last_scan
-            await tick(client, db)
+            await tick(client, db, publisher)
         except errors.FloodWaitError as e:
             with db:
                 put(db, "wait_until", int(time.time() + e.seconds + 2))

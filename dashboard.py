@@ -8,7 +8,7 @@ import time
 from telethon import Button
 
 from backlog import latest, progress, start
-from controls import get, names, options, put, reset_day, set_limits, window
+from controls import daily_used, get, names, options, put, reset_day, set_limits, window
 from core import URL, kind, next_time
 from worker import ZONE, pool
 
@@ -49,7 +49,8 @@ def counts(db, rid=0):
 
 
 class Dashboard:
-    def __init__(self, db, user, command, channel, clones=None):
+    def __init__(self, db, user, command, channel, clones=None, *, bot):
+        self.bot = bot
         self.db, self.user, self.command, self.channel, self.clones = (
             db,
             user,
@@ -110,26 +111,17 @@ class Dashboard:
         action = self.pending[1]
         if key.startswith("pick"):
             page = int(key[4:])
+            destination = action.startswith("destination")
             dialogs = [
                 d
                 for d in await self.user.get_dialogs()
-                if d.is_channel and not getattr(d.entity, "noforwards", False)
+                if d.is_channel
+                and (
+                    d.id != int(action.split()[1])
+                    if destination
+                    else not getattr(d.entity, "noforwards", False)
+                )
             ]
-            if action.startswith("destination"):
-                dialogs = [
-                    d
-                    for d in dialogs
-                    if d.id != int(action.split()[1])
-                    and (
-                        not getattr(d.entity, "broadcast", False)
-                        or getattr(d.entity, "creator", False)
-                        or getattr(
-                            getattr(d.entity, "admin_rights", None),
-                            "post_messages",
-                            False,
-                        )
-                    )
-                ]
             prefix = "field " + token + " "
             rows = [
                 [b(f"{d.name[:26]} · {d.id}", prefix + "id" + str(d.id))]
@@ -144,7 +136,7 @@ class Dashboard:
                 rows.append(navrow)
             rows.append([b("Cancel", self.back)])
             return (
-                "Choose a channel or send its ID."
+                "Select a channel or send its ID. Destination access is checked using the dashboard bot."
                 if dialogs
                 else "No eligible channels found. Send the channel ID or username."
             ), rows
@@ -192,9 +184,9 @@ class Dashboard:
             if len(parts) not in (2, 3) or len(staged) >= 30:
                 raise ValueError()
             src = await self.channel(self.user, parts[0])
-            dst = await self.channel(self.user, parts[1], True)
+            dst = await self.channel(self.bot, parts[1], True)
             end = await latest(self.user, src)
-            lo = int(parts[2]) if len(parts) == 3 else None
+            lo = int(parts[2]) if len(parts) == 3 else (1 if end else None)
             if lo is not None and not 1 <= lo <= end:
                 raise ValueError()
             staged.append((src, dst, lo, end))
@@ -242,18 +234,18 @@ class Dashboard:
             src = await self.channel(self.user, value)
             return self.ask(
                 f"destination {src}",
-                "Choose the destination below or send its @name or ID.",
+                "Select the destination or send its @name or ID. The dashboard bot needs admin rights with Post Messages.",
                 "routes",
             )
         if op == "destination":
-            dst = await self.channel(self.user, value, True)
+            dst = await self.channel(self.bot, value, True)
             key = f"{args[0]} {dst}"
             return self.page(
                 f"{args[0]} → {dst}\nChoose the first post.",
                 [
                     [
-                        b("Newest only", f"create {key} new"),
-                        b("All history", f"create {key} all"),
+                        b("All history + live", f"create {key} all"),
+                        b("Live only", f"create {key} new"),
                     ],
                     [b("Start at ID", f"begin {key}")],
                 ],
@@ -365,6 +357,7 @@ class Dashboard:
             cmd = "home"
         op, *args = cmd.split()
         if op in {
+            "scanall",
             "archiveconfirmed",
             "wipe",
             "delete",
@@ -400,7 +393,9 @@ class Dashboard:
                 "SELECT count(*),sum(enabled),sum(converted),sum(published) FROM routes"
             ).fetchone()
             wait = max(0, int(get(db, "wait_until") - time.time()))
-            text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {c or 0} converted   ·   {f or 0} sent\n{counts(db)}"
+            text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {daily_used(db)}/40 converted   ·   {f or 0} sent\n{counts(db)}"
+            if daily_used(db) >= 40:
+                text += "\nDaily conversion cap reached. Scanning continues. Resets at local midnight."
             if get(db, "busy"):
                 text += "\nWorker active"
             if wait:
@@ -460,6 +455,7 @@ class Dashboard:
                 rows = [
                     [b("＋ Add route", "source"), b("Bulk add", "bulk")],
                     [b("Channel IDs", "chats"), b("Route sets", "export")],
+                    [b("Scan all sources", "confirm scanall 0")],
                 ]
             for r in db.execute(
                 "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 6,)
@@ -560,8 +556,8 @@ class Dashboard:
             scope = int(args[1]) if len(args) > 1 else 0
             status = args[2] if len(args) > 2 else "pending"
             clause = {
-                "pending": "state NOT IN ('done','deleted','skipped','stopped')",
-                "held": "state IN ('review','failed')",
+                "pending": "state NOT IN ('done','deleted','skipped','stopped','protected')",
+                "held": "state IN ('review','failed','protected')",
                 "sent": "state='done'",
                 "cached": "payload!='' AND state='ready'",
             }[status]
@@ -626,7 +622,7 @@ class Dashboard:
         ):
             prompts = {
                 "source": "Choose the source below or send its @name or -100 ID.",
-                "bulk": "One pair per line, up to 30. Send source destination [first ID]. Without an ID a new route starts at newest.",
+                "bulk": "One pair per line, up to 30. Send source destination [first ID]. Without a start ID the full history is scanned.",
                 "begin": "Send first message ID.",
                 "range": "Enter the start ID, tap Next number, then enter the end ID. Both are included.",
                 "editpool": "Send trusted bot usernames separated by commas.",
@@ -636,7 +632,7 @@ class Dashboard:
                 "footer": "Send a footer or - to clear.",
                 "speed": "Send seconds or daily slots such as 09:00,18:30.",
                 "window": "Send HH:MM-HH:MM, including overnight windows, or - for all day.",
-                "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for unlimited. Maximum 1000 each.",
+                "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for no extra route limit. The shared 40-post cap remains. Maximum 1000 each.",
             }
             return self.ask(
                 cmd.replace("custom ", "limits ").replace("begin ", "first "),
@@ -644,7 +640,9 @@ class Dashboard:
                 "home",
             )
         if op == "create":
-            note = await self.command(self.user, db, "/add " + " ".join(args))
+            note = await self.command(
+                self.user, db, "/add " + " ".join(args), bot=self.bot
+            )
             return self.page(note, [[b("Manage routes", "routes")]])
         if op == "time":
             rows = [
@@ -681,10 +679,13 @@ class Dashboard:
             shared = get(db, f"source:{self.route(rid)['src']}") if rid else 0
             return self.page(
                 ("All existing routes" if not rid else f"Route #{rid}")
-                + " • daily conversion and send limits",
+                + " • daily conversion and send limits\nAll routes share a hard cap of 40 successful post conversions per day.",
                 [
-                    [b(str(x) if x else "Unlimited", f"cap {rid} {x}") for x in group]
-                    for group in [(50, 100, 200), (500, 1000, 0)]
+                    [
+                        b(str(x) if x else "No extra cap", f"cap {rid} {x}")
+                        for x in group
+                    ]
+                    for group in [(5, 10, 15), (20, 40, 0)]
                 ]
                 + [[b("Separate custom limits", f"custom {rid}")]]
                 + (
@@ -818,15 +819,20 @@ class Dashboard:
             )
         if op == "help":
             return self.page(
-                "Connect account → Manage routes → Add route. Choose newest, all or a starting ID.\n\nOld posts controls the history scan. Instant convert prepares posts ahead of the schedule. Instant send bypasses hours and delay but respects quotas.\n\nBulk import accepts one source and destination per line. Check delivery before retrying a review job. Never send Telegram secrets here.",
+                "Connect account → Manage routes → Add route. Choose All history + live to queue every eligible post. The dashboard bot posts to destinations. Daily cap is 40 across routes.\n\nOld posts controls the history scan. Instant convert prepares posts ahead of the schedule. Instant send bypasses hours and delay but respects quotas.\n\nBulk import accepts one source and destination per line. Check delivery before retrying a review job. Never send Telegram secrets here.",
                 [[b("Channel IDs", "chats"), b("Start setup", "source")]],
             )
         if op == "confirm":
             label = args[0]
             return self.verify(
                 " ".join(args),
-                f"Confirm {label} • {args[1]}?\n"
+                (
+                    "Scan all sources?\n"
+                    if label == "scanall"
+                    else f"Confirm {label} • {args[1]}?\n"
+                )
                 + {
+                    "scanall": "Queue eligible old posts for all active routes. Existing deliveries stay recorded. Paused routes are unchanged.",
                     "retry": "Check the destination first to avoid duplicate delivery.",
                     "delete": "Remove this route and all its job records.",
                     "statsreset": "Only reporting totals reset. Daily quotas remain.",
@@ -837,13 +843,25 @@ class Dashboard:
                 }.get(label, "This affects the selected records."),
                 "home",
             )
+        if op == "scanall":
+            with db:
+                active = db.execute(
+                    "SELECT * FROM routes WHERE enabled AND NOT paused"
+                ).fetchall()
+                for route in active:
+                    start(db, route["id"], 1, route["cursor"] or 0)
+            return self.page(
+                f"Full scan requested for {len(active)} active routes. Live monitoring continues. Paused routes are unchanged.",
+                [],
+                "routes",
+            )
         if op == "probe":
             r = self.route(rid)
             await self.channel(self.user, str(r["src"]))
-            await self.channel(self.user, str(r["dst"]), True)
+            await self.channel(self.bot, str(r["dst"]), True)
             src, dst = (
                 await self.user.get_entity(r["src"]),
-                await self.user.get_entity(r["dst"]),
+                await self.bot.get_entity(r["dst"]),
             )
             with db:
                 db.execute(

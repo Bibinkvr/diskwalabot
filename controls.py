@@ -35,8 +35,31 @@ def inside(spec, clock):
     return a <= clock <= b if a <= b else clock >= a or clock <= b
 
 
+DAILY_CAP = 40
+
+
+def daily_used(db, now=None):
+    if now is None:
+        import time
+
+        now = time.time()
+    day = local(now).date().isoformat()
+    row = db.execute("SELECT used FROM daily_budget WHERE day=?", (day,)).fetchone()
+    return (
+        row[0]
+        if row
+        else db.execute(
+            "SELECT coalesce(sum(converted),0) FROM routes WHERE day=?", (day,)
+        ).fetchone()[0]
+    )
+
+
 def reset_day(db, now):
     day = local(now).date().isoformat()
+    db.execute(
+        "INSERT OR IGNORE INTO daily_budget(day,used) SELECT ?,coalesce(sum(converted),0) FROM routes WHERE day=?",
+        (day, day),
+    )
     db.execute(
         "UPDATE routes SET day=?,converted=0,published=0 WHERE day!=?", (day, day)
     )

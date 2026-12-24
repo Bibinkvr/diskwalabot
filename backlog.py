@@ -5,6 +5,7 @@ import time
 
 def migrate(db):
     with db:
+        db.execute("CREATE TABLE IF NOT EXISTS daily_budget(day TEXT PRIMARY KEY, used INTEGER NOT NULL)")
         for table, fields in {
             "routes": [
                 "climit INTEGER DEFAULT 0",

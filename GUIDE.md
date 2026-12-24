@@ -2,9 +2,17 @@
 
 [Back to README](README.md)
 
-Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and posts verified results. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
+Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and leaves publishing to the dashboard bot. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
 
 [First launch](#first-launch) · [Features](#features) · [Conversion flow](#conversion-flow) · [Live and historical posts](#live-and-historical-posts) · [Inline dashboard](#inline-dashboard) · [Button paths](#button-paths)
+
+## Source scanning and destination permissions
+
+For existing routes select **Manage routes → Scan all sources → Confirm**. This restarts history discovery for enabled routes with history unpaused. Existing delivery records prevent repeat sends. New bulk imports start from the oldest accessible post unless a start ID is supplied. Live monitoring continues while older posts are queued.
+
+The daily limit is **40 successfully converted posts per relay instance**, shared by all routes. Independent destination jobs count separately. Albums and mixed posts count once per route. Retries and multi-link posts can involve more than 40 converter requests. Cached results can still publish after the cap. Lower route limits, flood waits and scheduling may reduce throughput. At 40 per day, 2,000 eligible jobs require at least 50 daily allowances. The counter survives restarts and resets at midnight in TIMEZONE.
+
+The bot publishes text and uploads permitted media under its own identity. The worker temporarily stages one attachment at a time on disk and cleans it up after upload. Allow sufficient free disk space. Posting in a channel may display the channel name. No fallback sends through the member account. If **BotAccessRequired** appears, grant the bot the required rights and re-enable the route. Individual protected posts are marked **protected**. A route whose source enables content protection is paused. Ask the source owner for permission to share.
 
 ## Features
 
@@ -22,7 +30,7 @@ Manage authorized Telegram channels from a private, owner-only dashboard. The us
 
 ## Conversion flow
 
-The dashboard bot accepts your settings. Your signed-in Telegram user account reads channels, contacts converters and publishes to the destination. Only use channels and content you have permission to share.
+The dashboard bot accepts your settings. Your signed-in Telegram user account reads channels, contacts converters and passes approved results to the dashboard bot for publishing. Only use channels and content you have permission to share.
 
 ```mermaid
 flowchart TD
@@ -70,7 +78,7 @@ flowchart TD
 
 ### Example for 2,500 older posts
 
-1. Open **Manage routes → Add route**. Choose the source and destination, then select **All history**. For a limited import, choose **Newest only** and use **Old posts → Choose ID range** instead.
+1. Open **Manage routes → Add route**. Choose the source and destination, then select **All history + live**. For a limited import, choose **Live only** and use **Old posts → Choose ID range** instead.
 2. Open **Manage routes → your route → Old posts**. The worker reads up to 100 messages per history batch. A continuous run of 2,500 individual messages takes at least 25 history batches. Albums, gaps and unsupported links affect the number of jobs.
 3. Check both percentages. **Scan** measures the message ID range covered. **Published** measures completed deliveries among discovered historical jobs in the range. A 100% scan can still have pending conversions.
 4. Use **Pause history** to let live posts continue. **Resume history** uses the saved position. A worker restart also preserves progress.
@@ -146,12 +154,12 @@ On Windows PowerShell use `py -3.12 -m venv .venv`, then `.\.venv\Scripts\Activa
 
 ## Button paths
 
-Open **Manage routes → Add route → Choose from my channels**. Select the source and destination. You can also send a public username or a numeric channel ID at either prompt. The connected user account needs read access to sources and posting rights in destinations. Protected sources are excluded.
+Open **Manage routes → Add route → Choose from my channels**. Select the source and destination. You can also send a public username or a numeric channel ID at either prompt. The user account needs only member read access to sources. The dashboard bot needs destination admin rights with Post Messages. The user account need not administer the destination. If it is absent from the picker, enter its @name or numeric ID. Protected sources are excluded.
 
 | Task | Buttons |
 |---|---|
-| Monitor only new posts | Add route → Newest only |
-| Include the entire backlog | Add route → All history |
+| Monitor only new posts | Add route → Live only |
+| Include the entire backlog | Add route → All history + live |
 | Begin at a specific message | Add route → Start at ID → digits → Apply |
 | See channel IDs | Manage routes → Channel IDs |
 | Pause or enable a route | Manage routes → select a route → Pause route or Enable route |
@@ -190,7 +198,7 @@ Stop the old process. Keep .env and data/ private and in place. Copy the new pro
 
 ## Large channels and live priority
 
-Select **Manage routes → route → Old posts** for progress, history controls and retries. To import a specific range only, start with Newest only, then select Choose ID range. Enter the first message ID, tap Next number, enter the last ID and tap Apply. Both bounds are included. Deleted IDs leave gaps. Choose whole albums. A new scan range keeps pending work from earlier scans unless you stop history first.
+Select **Manage routes → route → Old posts** for progress, history controls and retries. To import a specific range only, start with Live only, then select Choose ID range. Enter the first message ID, tap Next number, enter the last ID and tap Apply. Both bounds are included. Deleted IDs leave gaps. Choose whole albums. A new scan range keeps pending work from earlier scans unless you stop history first.
 
 | Button | Result |
 |---|---|

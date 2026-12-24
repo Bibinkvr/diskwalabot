@@ -36,6 +36,8 @@ class Source:
 
 class Backlog(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.publisher = AsyncMock()
+        self.publisher.prepare.side_effect = lambda user, media: media
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = self.temp.name + "/db"
@@ -114,7 +116,7 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
         await self.step()
         with patch("worker.convert", side_effect=TimeoutError()) as mock:
             for attempt in range(4):
-                await tick(self.client, self.db)
+                await tick(self.client, self.db, self.publisher)
                 row = self.db.execute("SELECT * FROM jobs").fetchone()
                 self.assertEqual(row["attempts"], attempt + 1)
                 self.assertIsNone(choose(self.db, time.time()))
@@ -123,7 +125,7 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
                         row["retry_at"] - time.time(), 60 * 2**attempt, delta=2
                     )
                     self.db.execute("UPDATE jobs SET retry_at=1")
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
             self.assertEqual(mock.await_count, 4)
         await self.cmd("/retryfailed 1")
         self.assertEqual(choose(self.db, time.time())["attempts"], 0)
@@ -131,9 +133,9 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
     async def test_delivery_uncertainty(self):
         self.client = Source(1)
         await self.step()
-        self.client.send_message.side_effect = TimeoutError()
+        self.publisher.send_message.side_effect = TimeoutError()
         with patch("worker.convert", return_value=(OUT, msg(2, OUT))):
-            await tick(self.client, self.db)
+            await tick(self.client, self.db, self.publisher)
         await self.cmd("/retryfailed 1")
         self.assertEqual(
             tuple(self.db.execute("SELECT state,retry_at FROM jobs").fetchone()),
