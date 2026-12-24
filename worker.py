@@ -7,6 +7,7 @@ from telethon import errors, types
 
 from backlog import failure, initialize, mark_missing, reconcile, rotate
 from controls import (
+    batch_pending,
     can_convert,
     can_send,
     clean,
@@ -342,17 +343,11 @@ async def tick(client, db, publisher):
     now = time.time()
     with db:
         reset_day(db, now)
-        db.execute("""UPDATE routes SET instant_c=0 WHERE instant_c=2 AND pos>=hi AND NOT EXISTS
-           (SELECT 1 FROM jobs WHERE route=routes.id AND payload='' AND (state='ready' OR retry_at>0))""")
-        if (
-            get(db, "batch")
-            and not db.execute("""SELECT 1 FROM jobs j JOIN routes r ON j.route=r.id
-             WHERE r.enabled AND j.payload='' AND j.state IN ('ready','failed') AND (j.state='ready' OR j.retry_at>0)
-             AND (r.pos<r.hi OR j.history=0 OR r.paused=0) LIMIT 1""").fetchone()
-            and not db.execute(
-                "SELECT 1 FROM routes WHERE enabled AND paused=0 AND pos<hi"
-            ).fetchone()
-        ):
+        for row in db.execute("SELECT id FROM routes WHERE instant_c=2").fetchall():
+            if not batch_pending(db, 1, row["id"]):
+                db.execute("UPDATE routes SET instant_c=0 WHERE id=?", (row["id"],))
+        mode = get(db, "batch")
+        if mode and not batch_pending(db, mode):
             put(db, "batch", 0)
         for r in db.execute(
             "SELECT * FROM routes WHERE enabled AND due<=?", (now,)

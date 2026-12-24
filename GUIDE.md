@@ -98,7 +98,7 @@ Stop the old process and back up the complete data directory and .env privately.
 | Statistics | Compare daily conversion and send counts against limits. Reset reporting totals independently of daily usage. |
 | All queues | Browse pending, cached, held and sent jobs. Check the destination before retrying uncertain deliveries. |
 | Convert all now | Prepare eligible pending posts before their posting time. Daily caps still apply. Stop preconversion from the main screen. |
-| Daily limits | Prepare jobs ahead of schedule on routes with a conversion cap. Normal scheduled publishing continues elsewhere. |
+| Convert to limits | Prepare jobs ahead of schedule on routes with a conversion cap. Normal scheduled publishing continues elsewhere. |
 | Bulk limits / Posting time | Apply settings to every existing route. New routes retain the ordinary defaults. |
 | Global config | Manage shared headers, footers, text removal, trusted converter pools and maintenance. |
 | Owner tools | Manage separate clone processes, review connections, or maintain the database. |
@@ -148,7 +148,7 @@ On Windows PowerShell use `py -3.12 -m venv .venv`, then `.\.venv\Scripts\Activa
 
 1. Set API_ID and API_HASH from https://my.telegram.org/apps, BOT_TOKEN from @BotFather and OWNER_ID to your personal numeric Telegram ID. Keep these local. Set LOGIN_UI=desktop for local Tk input dialogs with OK buttons on Windows or Linux with a graphical display and Tk installed.
 2. In your user account open @DW2DW_LinkConverterBot and @TB2DW_2_LinkConverterBot. Start each and complete any DiskWala account setup they require. Verify the linked account with your own test files.
-3. Run `python app.py`. Open the dashboard bot on a second screen, tap Start and press **Connect account** and choose **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. For a single screen, choose Local OTP with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
+3. Run `python app.py`. Open the dashboard bot on a second screen, tap Start and press **Connect account** and choose **Connect account • QR**. On your phone open Telegram → Settings → Devices → Link Desktop Device. Scan and approve only a QR you requested on your own trusted host. This grants the host a full user session. The account must match OWNER_ID. The bot attempts to delete the temporary image after approval or expiry. Request a fresh QR if it expires. Two-step passwords are entered only on the host. Local OTP appears only with an interactive terminal or desktop. For a background VPS service requiring two-step verification, stop the service, run `python app.py --login` over private SSH, then restart. Never send login codes or passwords in chat.
 4. Use one process per data directory. Keep the process running. The session persists in data/account.session and the queue in data/routes.db. Protect the entire directory like your account password. Revoke the session from Telegram Devices if exposed.
 5. For continuous Linux operation after interactive login, run `pm2 start .venv/bin/python --name diskwala-relay --interpreter none -- app.py` from this directory if PM2 is installed. Stop any foreground instance first.
 
@@ -204,7 +204,7 @@ Select **Manage routes → route → Old posts** for progress, history controls 
 |---|---|
 | Refresh | Recalculate scan and publishing progress |
 | Pause history / Resume history | Control historical work while live monitoring continues |
-| Stop → Confirm | Stop pending history. A later history scan can requeue stopped jobs. |
+| Stop → Confirm | Stop pending history. Resume history restores the scan position and stopped jobs. |
 | Scan all → Confirm | Rescan through the live cursor while retaining delivery records |
 | Retry failed | Reset failed conversions on the route, excluding uncertain deliveries |
 

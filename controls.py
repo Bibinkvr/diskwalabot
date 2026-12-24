@@ -95,3 +95,24 @@ def set_limits(db, rid, c, f):
     db.execute(
         "UPDATE routes SET climit=?,flimit=? WHERE ?=0 OR id=?", (c, f, rid, rid)
     )
+
+
+def batch_pending(db, mode, rid=0):
+    """Account for the selected mode, paused lanes, limits and cached jobs."""
+    return (
+        db.execute(
+            """
+        SELECT 1 FROM routes r LEFT JOIN settings s ON s.key='source:'||r.src
+        WHERE r.enabled AND (?=0 OR r.id=?)
+        AND (?=1 OR r.climit>0 OR coalesce(s.value,0)>0)
+        AND (r.climit=0 OR r.converted<r.climit)
+        AND (coalesce(s.value,0)=0 OR (SELECT sum(converted) FROM routes WHERE src=r.src)<s.value)
+        AND ((r.paused=0 AND r.pos<r.hi) OR EXISTS (
+            SELECT 1 FROM jobs j WHERE j.route=r.id AND j.missing=0 AND j.payload=''
+            AND (j.history=0 OR r.paused=0)
+            AND (j.state='ready' OR (j.state='failed' AND j.retry_at>0))
+        )) LIMIT 1""",
+            (rid, rid, mode),
+        ).fetchone()
+        is not None
+    )

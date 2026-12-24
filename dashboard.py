@@ -10,6 +10,7 @@ from telethon import Button
 from backlog import latest, progress, start
 from controls import (
     DEFAULT_ROUTE_LIMIT,
+    batch_pending,
     get,
     names,
     options,
@@ -69,6 +70,7 @@ class Dashboard:
         )
         self.pending = None
         self.confirm = None
+        self.local_login = False
 
     def route(self, rid):
         r = self.db.execute("SELECT * FROM routes WHERE id=?", (rid,)).fetchone()
@@ -181,7 +183,10 @@ class Dashboard:
         return text, [[b("Confirm", f"yes {token}"), b("Cancel", back)]]
 
     def page(self, text, rows, back="home"):
-        return text[:3800], rows + [[b("‹ Back", back), b("🏠 Dashboard", "home")]]
+        footer = [b("🏠 Dashboard", "home")]
+        if back != "home":
+            footer.insert(0, b("‹ Back", back))
+        return text[:3800], rows + [footer]
 
     async def bulk(self, raw):
         db = self.db
@@ -397,6 +402,24 @@ class Dashboard:
         back = f"route {rid}" if rid else "config"
         with db:
             reset_day(db, time.time())
+        if not online and op in (
+            "source",
+            "bulk",
+            "chats",
+            "probe",
+            "append",
+            "editpool",
+            "create",
+            "begin",
+            "history",
+            "range",
+            "scanall",
+            "boost",
+        ):
+            return self.page(
+                "Connect your Telegram account to continue.",
+                [[b("Connect account", "account")]],
+            )
         if op == "home":
             total, active, c, f = db.execute(
                 "SELECT count(*),sum(enabled),sum(converted),sum(published) FROM routes"
@@ -413,7 +436,11 @@ class Dashboard:
             if wait:
                 text += f"\nTelegram cooldown  {wait}s"
             if get(db, "batch"):
-                text += "\nPreconversion active"
+                text += "\nPreparing posts • " + (
+                    "all eligible routes"
+                    if get(db, "batch") == 1
+                    else "routes with daily limits"
+                )
             rows = [
                 [
                     b(
@@ -427,23 +454,38 @@ class Dashboard:
                 ],
                 [b("📂 Manage routes", "routes"), b("🌐 Connections", "monitor")],
                 [b("📊 Statistics", "stats"), b("📋 All queues", "queue")],
-                [b("⚡ Convert all now", "batch 1"), b("Daily limits", "batch 2")],
                 [b("📏 Bulk limits", "limits 0"), b("⏱ Posting time", "time 0")],
                 [b("⚙ Global config", "config"), b("🤖 Converter bots", "pools")],
                 [b("Owner tools", "owner"), b("Help", "help")],
                 [b("↻ Refresh", "home"), b("Close", "close")],
             ]
+            if online and active and not get(db, "paused") and not get(db, "storage"):
+                modes = [
+                    b(label, f"batch {value}")
+                    for label, value in (
+                        ("⚡ Convert all now", 1),
+                        ("Convert to limits", 2),
+                    )
+                    if get(db, "batch") != value
+                ]
+                rows.insert(3, modes)
             if get(db, "storage"):
                 rows.insert(0, [b("Storage full • reset", "storage")])
             if get(db, "batch"):
                 rows.insert(1, [b("Stop preconversion", "batch 0")])
             return text, rows
         if op == "account":
+            if online:
+                return self.page(
+                    "User session • connected",
+                    [[b("Reconnect", "reconnect"), b("Log out", "logout")]],
+                )
+            choices = [b("Connect account • QR", "qr")]
+            if self.local_login:
+                choices.append(b("Local OTP", "login"))
             return self.page(
-                "User session • " + ("connected" if online else "offline"),
-                [[b("Reconnect", "reconnect"), b("Log out", "logout")]]
-                if online
-                else [[b("Connect account • QR", "qr"), b("Local OTP", "login")]],
+                "User session • offline. Use QR approval or run python app.py --login on the host with the service stopped.",
+                [choices],
             )
         if op in ("routes", "monitor", "stats", "export"):
             page = rid
@@ -512,6 +554,8 @@ class Dashboard:
                 f"Today  C {r['converted']}/{r['climit'] or '∞'}  •  F {r['published']}/{r['flimit'] or '∞'}\n"
                 f"Schedule  {r['schedule']}  •  {r['hours'] or 'all day'}\n{r['error']}"
             )
+            if r["instant_c"] == 2:
+                text += "\nOne-time conversion is active."
             if op == "progress":
                 return self.page(
                     progress(db, r),
@@ -552,7 +596,11 @@ class Dashboard:
                         ),
                     ],
                     [
-                        b("Convert queue now", f"boost {rid}"),
+                        *(
+                            [b("Convert queue now", f"boost {rid}")]
+                            if r["enabled"] and not r["instant_c"]
+                            else []
+                        ),
                         b("Old posts", f"progress {rid}"),
                     ],
                     [b("Time & interval", f"time {rid}"), b("Limits", f"limits {rid}")],
@@ -575,7 +623,12 @@ class Dashboard:
             }[status]
             where = f" FROM jobs WHERE (?=0 OR route=?) AND {clause}"
             total = db.execute("SELECT count(*)" + where, (scope, scope)).fetchone()[0]
-            lines = [counts(db, scope), f"{status.title()} • {total}"]
+            last = max(0, (total - 1) // 6)
+            rid = min(rid, last)
+            lines = [
+                counts(db, scope),
+                f"{status.title()} • {total} • page {rid + 1}/{last + 1}",
+            ]
             rows = [
                 [
                     b(k.title(), f"queue 0 {scope} {k}")
@@ -605,16 +658,12 @@ class Dashboard:
                             b(f"Skip {j['id']}", f"confirm skip {j['id']}"),
                         ]
                     )
-            rows.append(
-                [
-                    b("‹", f"queue {max(0, rid - 1)} {scope} {status}"),
-                    b("Refresh", f"queue {rid} {scope} {status}"),
-                    b(
-                        "›",
-                        f"queue {min(max(0, (total - 1) // 6), rid + 1)} {scope} {status}",
-                    ),
-                ]
-            )
+            pages = [b("Refresh", f"queue {rid} {scope} {status}")]
+            if rid:
+                pages.insert(0, b("‹ Previous", f"queue {rid - 1} {scope} {status}"))
+            if rid < last:
+                pages.append(b("Next ›", f"queue {rid + 1} {scope} {status}"))
+            rows.append(pages)
             return self.page(
                 "\n".join(lines), rows, f"route {scope}" if scope else "home"
             )
@@ -646,10 +695,21 @@ class Dashboard:
                 "window": "Send HH:MM-HH:MM, including overnight windows, or - for all day.",
                 "custom": "Enter the conversion limit, tap Next number, then enter the forwarding limit. Use 0 for unlimited. Maximum 1000 each.",
             }
+            parent = {
+                "source": "routes",
+                "bulk": "routes",
+                "begin": "routes",
+                "range": f"progress {rid}",
+                "editpool": cmd.replace("editpool ", "pool "),
+                "append": cmd.replace("append ", "pool "),
+                "speed": f"time {rid}",
+                "window": f"time {rid}",
+                "custom": f"limits {rid}",
+            }.get(op, f"filters {rid}")
             return self.ask(
                 cmd.replace("custom ", "limits ").replace("begin ", "first "),
                 prompts[op],
-                "home",
+                parent,
             )
         if op == "create":
             note = await self.command(
@@ -723,16 +783,22 @@ class Dashboard:
                 else {"header": rules.get("header"), "footer": rules.get("footer")}
             )
             rows = [
-                [b("Edit header", f"header {rid}"), b("Edit footer", f"footer {rid}")],
-                [
-                    b("Clear header", f"clearheader {rid}"),
-                    b("Clear footer", f"clearfooter {rid}"),
-                ],
-                [
-                    b("＋ Removal text", f"remove {rid}"),
-                    b("Clear filters", f"confirm filtersclear {rid}"),
-                ],
+                [b("Edit header", f"header {rid}"), b("Edit footer", f"footer {rid}")]
             ]
+            clear = [
+                b("Clear " + name, f"clear{name} {rid}")
+                for name in ("header", "footer")
+                if source[name]
+            ]
+            if clear:
+                rows.append(clear)
+            edits = []
+            if len(rules.get("remove", [])) < 20:
+                edits.append(b("＋ Removal text", f"remove {rid}"))
+            if rules.get("remove"):
+                edits.append(b("Clear filters", f"confirm filtersclear {rid}"))
+            if edits:
+                rows.append(edits)
             for i, term in enumerate(rules.get("remove", [])):
                 rows.append([b("Delete • " + term[:35], f"drop {rid} {i}")])
             return self.page(
@@ -753,22 +819,23 @@ class Dashboard:
             entries = names(db, key, pool(key))
             rows = []
             for i, name in enumerate(entries):
-                rows.append(
-                    [
-                        b(("⭐ " if i == 0 else "↑ ") + name, f"primary {key} {i}"),
-                        b("Remove", f"dropbot {key} {i}"),
-                    ]
-                )
+                row = []
+                if i:
+                    row.append(b("↑ " + name, f"primary {key} {i}"))
+                if len(entries) > 1:
+                    row.append(
+                        b(f"Remove {name}" if not i else "Remove", f"dropbot {key} {i}")
+                    )
+                if row:
+                    rows.append(row)
+            actions = [b("Replace", f"editpool {key}")]
+            if len(entries) < 12:
+                actions.insert(0, b("＋ Add", f"append {key}"))
+            if get(db, "bots:" + key) and get(db, "bots:" + key) != "[]":
+                actions.append(b("Defaults", f"default {key}"))
             return self.page(
-                "Tap a name to make it first in rotation.",
-                rows
-                + [
-                    [
-                        b("＋ Add", f"append {key}"),
-                        b("Replace", f"editpool {key}"),
-                        b("Defaults", f"default {key}"),
-                    ]
-                ],
+                f"First in rotation • @{entries[0]}\nUse ↑ to promote a different bot.",
+                rows + [actions],
                 "pools",
             )
         if op == "config":
@@ -787,7 +854,8 @@ class Dashboard:
             return self.page(
                 "Owner dashboard",
                 [
-                    [b("Manage clones", "clones"), b("Maintenance", "maintenance")],
+                    ([b("Manage clones", "clones")] if self.clones else [])
+                    + [b("Maintenance", "maintenance")],
                     [
                         b("Connection monitor", "monitor"),
                         b("Global settings", "config"),
@@ -916,8 +984,32 @@ class Dashboard:
             elif op == "storage":
                 put(db, "storage", 0)
             elif op == "batch":
+                if rid and not online:
+                    return self.page(
+                        "Connect your account first.", [[b("Account", "account")]]
+                    )
+                if rid and (get(db, "paused") or get(db, "storage")):
+                    return self.page(
+                        "Resume the relay or resolve storage before starting a batch.",
+                        [],
+                    )
+                if rid and not batch_pending(db, rid):
+                    return self.page(
+                        "No eligible posts or unscanned history for this batch.",
+                        [[b("View queues", "queue")]],
+                    )
                 put(db, "batch", rid)
             elif op in ("flipc", "flipf", "boost"):
+                if op == "boost" and (
+                    get(db, "paused")
+                    or get(db, "storage")
+                    or not batch_pending(db, 1, rid)
+                ):
+                    return self.page(
+                        "No eligible work. Check the route, paused history and queue.",
+                        [],
+                        back,
+                    )
                 col = "instant_f" if op == "flipf" else "instant_c"
                 db.execute(
                     f"UPDATE routes SET {col}="
@@ -927,6 +1019,14 @@ class Dashboard:
                 )
                 target = back
             elif op in ("interval", "cap", "hours"):
+                if (
+                    not rid
+                    and not db.execute("SELECT 1 FROM routes LIMIT 1").fetchone()
+                ):
+                    return self.page(
+                        "Add a route before applying bulk settings.",
+                        [[b("Add route", "source")]],
+                    )
                 target = await self.input(
                     {"interval": "speed", "cap": "limits", "hours": "window"}[op]
                     + f" {rid}",
@@ -973,11 +1073,12 @@ class Dashboard:
                     db.execute("DELETE FROM routes WHERE ?=0 OR id=?", (rid, rid))
                     if rid:
                         db.execute(
-                            "DELETE FROM settings WHERE key=?", (f"format:{rid}",)
+                            "DELETE FROM settings WHERE key IN (?,?)",
+                            (f"format:{rid}", f"history-stop:{rid}"),
                         )
                     else:
                         db.execute(
-                            "DELETE FROM settings WHERE key LIKE 'format:%' AND key!='format:0'"
+                            "DELETE FROM settings WHERE (key LIKE 'format:%' AND key!='format:0') OR key LIKE 'history-stop:%' OR key LIKE 'source:%'"
                         )
                     if op == "wipe":
                         db.execute("DELETE FROM settings")
@@ -985,4 +1086,10 @@ class Dashboard:
                             put(db, key, val)
             else:
                 raise ValueError()
-        return await self.handle(target, True, online)
+        text, rows = await self.handle(target, True, online)
+        if op in ("interval", "cap", "hours"):
+            text = (
+                f"Saved for {'route #' + str(rid) if rid else 'all existing routes'} • {args[1]}\n"
+                + text
+            )
+        return text, rows

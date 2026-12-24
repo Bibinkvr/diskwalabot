@@ -8,7 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events
-from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, RPCError
+from telethon.errors import MessageNotModifiedError, RPCError
 from telethon.sessions import MemorySession
 
 from backlog import initialize, latest, progress, start
@@ -74,6 +74,10 @@ async def command(client, db, cmd, *, bot=None):
             return "Channel loop blocked. Keep source and destination sets separate."
         if mode not in ("all", "new"):
             raise ValueError()
+        if db.execute("SELECT 1 FROM routes WHERE src=? AND dst=?", (s, d)).fetchone():
+            return (
+                "This route already exists. Open Manage routes to change its settings."
+            )
         cursor = await latest(client, s)
         with db:
             rid = db.execute(
@@ -118,10 +122,30 @@ async def command(client, db, cmd, *, bot=None):
                 "UPDATE routes SET enabled=? WHERE id=?", (action == "/resume", rid)
             )
         elif action in ("/hpause", "/hresume"):
+            if action == "/hresume" and route["paused"]:
+                db.execute(
+                    "UPDATE jobs SET state='ready',attempts=0,retry_at=0,error='' WHERE state='stopped' AND route=? AND history=1 AND missing=0 AND CAST(ids AS INTEGER) BETWEEN ? AND ?",
+                    (rid, route["lo"], route["hi"]),
+                )
+                if (
+                    route["pos"] >= route["hi"]
+                    and db.execute(
+                        "SELECT 1 FROM settings WHERE key=?", (f"history-stop:{rid}",)
+                    ).fetchone()
+                ):
+                    db.execute(
+                        "UPDATE routes SET pos=?,generation=generation+1 WHERE id=?",
+                        (get(db, f"history-stop:{rid}"), rid),
+                    )
+                db.execute("DELETE FROM settings WHERE key=?", (f"history-stop:{rid}",))
             db.execute(
                 "UPDATE routes SET paused=? WHERE id=?", (action == "/hpause", rid)
             )
         elif action == "/hstop" and args[2:] == ["confirm"]:
+            db.execute(
+                "INSERT OR IGNORE INTO settings VALUES(?,?)",
+                (f"history-stop:{rid}", route["pos"]),
+            )
             db.execute(
                 "UPDATE routes SET paused=1,pos=hi,generation=generation+1 WHERE id=?",
                 (rid,),
@@ -131,10 +155,11 @@ async def command(client, db, cmd, *, bot=None):
                 (rid,),
             )
         elif action == "/retryfailed":
-            db.execute(
+            changed = db.execute(
                 "UPDATE jobs SET state='ready',retry_at=0,attempts=0,error='' WHERE route=? AND missing=0 AND state='failed'",
                 (rid,),
-            )
+            ).rowcount
+            return f"Queued {changed} failed jobs for retry."
         elif action == "/schedule":
             spec = args[2]
             due = next_time(spec, time.time(), ZONE)
@@ -152,21 +177,6 @@ async def command(client, db, cmd, *, bot=None):
         else:
             raise ValueError()
     return "Route updated."
-
-
-def keypad_view(value, note=""):
-    lines = ["Two-step verification", f"Code: {value if value else '(empty)'}"]
-    if note:
-        lines.append(note)
-    lines.append("Tap digits below, then tap Verify ✓ (or type letters/symbols).")
-    buttons = [
-        [Button.inline("1", "2fa_d 1"), Button.inline("2", "2fa_d 2"), Button.inline("3", "2fa_d 3")],
-        [Button.inline("4", "2fa_d 4"), Button.inline("5", "2fa_d 5"), Button.inline("6", "2fa_d 6")],
-        [Button.inline("7", "2fa_d 7"), Button.inline("8", "2fa_d 8"), Button.inline("9", "2fa_d 9")],
-        [Button.inline("⌫", "2fa_del"), Button.inline("0", "2fa_d 0"), Button.inline("Clear", "2fa_clr")],
-        [Button.inline("Verify ✓", "2fa_ok"), Button.inline("Cancel", "2fa_cancel")],
-    ]
-    return "\n".join(lines), buttons
 
 
 async def main():
@@ -200,7 +210,7 @@ async def main():
     clones = None if os.getenv("RELAY_CHILD") else Clones()
     if clones:
         await clones.restore()
-    ui = Dashboard(db, user, command, channel, clones,bot=admin)
+    ui = Dashboard(db, user, command, channel, clones, bot=admin)
     with db:
         put(db, "busy", 0)
 
@@ -216,8 +226,7 @@ async def main():
         await activate()
 
     refresh_task = None
-    awaiting_2fa = 0.0
-    twofa_buf = ""
+    ui.local_login = bool(GUI or sys.stdin.isatty())
 
     async def refresh(event, cmd):
         for _ in range(20):
@@ -240,130 +249,30 @@ async def main():
     @admin.on(events.NewMessage(incoming=True))
     @admin.on(events.CallbackQuery())
     async def handle(e):
-        nonlocal user, worker, refresh_task, awaiting_2fa, twofa_buf
+        nonlocal user, worker, refresh_task
         if e.sender_id != OWNER or e.chat_id != OWNER:
             return
         callback = isinstance(e, events.CallbackQuery.Event)
         if callback:
-            await e.answer()
+            with suppress(RPCError):
+                await e.answer()
         cmd = e.data.decode() if callback else (e.raw_text or "").strip()
         online = worker is not None and not worker.done()
         if refresh_task:
             refresh_task.cancel()
             refresh_task = None
-        if lock.locked():
+        if lock.locked() and not (callback and cmd.startswith("field ")):
             await e.respond("Another action is running. Please wait.")
             return
         async with lock:
             try:
                 cmd = cmd or "/start"
                 if callback and cmd.startswith("2fa_"):
-                    if not awaiting_2fa or time.monotonic() > awaiting_2fa:
-                        awaiting_2fa = 0.0
-                        twofa_buf = ""
-                        text, buttons = ui.page(
-                            "Two-step verification expired. Tap Connect account → QR again.",
-                            [],
-                        )
-                    elif cmd.startswith("2fa_d "):
-                        digit = cmd.split(" ", 1)[1]
-                        if len(digit) == 1 and digit.isdigit() and len(twofa_buf) < 64:
-                            twofa_buf += digit
-                        awaiting_2fa = time.monotonic() + 180
-                        text, buttons = keypad_view(twofa_buf)
-                    elif cmd == "2fa_del":
-                        twofa_buf = twofa_buf[:-1]
-                        awaiting_2fa = time.monotonic() + 180
-                        text, buttons = keypad_view(twofa_buf)
-                    elif cmd == "2fa_clr":
-                        twofa_buf = ""
-                        awaiting_2fa = time.monotonic() + 180
-                        text, buttons = keypad_view(twofa_buf)
-                    elif cmd == "2fa_cancel":
-                        awaiting_2fa = 0.0
-                        twofa_buf = ""
-                        text, buttons = ui.page("Two-step verification cancelled.", [])
-                    elif cmd == "2fa_ok":
-                        if not twofa_buf:
-                            awaiting_2fa = time.monotonic() + 180
-                            text, buttons = keypad_view(
-                                twofa_buf, "Enter your password first."
-                            )
-                        else:
-                            password = twofa_buf
-                            twofa_buf = ""
-                            try:
-                                await user.sign_in(password=password)
-                                await check_owner(user, OWNER, fresh=True)
-                                awaiting_2fa = 0.0
-                                await activate()
-                                text, buttons = await ui.handle("home", True, True)
-                            except PasswordHashInvalidError:
-                                awaiting_2fa = time.monotonic() + 180
-                                text, buttons = keypad_view(
-                                    "", "Incorrect password. Try again."
-                                )
-                            except Exception:
-                                awaiting_2fa = 0.0
-                                raise
-                    else:
-                        text, buttons = keypad_view(twofa_buf)
-                    try:
-                        await e.edit(
-                            text,
-                            buttons=buttons,
-                            parse_mode=None,
-                            link_preview=False,
-                        )
-                    except MessageNotModifiedError:
-                        pass
+                    await e.edit(
+                        "This login form has expired. Never enter passwords in chat.",
+                        buttons=[[Button.inline("Account", "account")]],
+                    )
                     return
-                if awaiting_2fa:
-                    if time.monotonic() > awaiting_2fa:
-                        awaiting_2fa = 0.0
-                        twofa_buf = ""
-                        if not callback:
-                            await e.respond(
-                                "Two-step verification expired. Tap Connect account → QR again.",
-                                parse_mode=None,
-                            )
-                            return
-                    elif callback:
-                        awaiting_2fa = 0.0
-                        twofa_buf = ""
-                    else:
-                        with suppress(RPCError, OSError):
-                            await e.delete()
-                        if cmd.lower() in ("/cancel", "cancel"):
-                            awaiting_2fa = 0.0
-                            twofa_buf = ""
-                            text, buttons = ui.page(
-                                "Two-step verification cancelled.", []
-                            )
-                        else:
-                            try:
-                                await user.sign_in(password=e.raw_text or "")
-                                await check_owner(user, OWNER, fresh=True)
-                                awaiting_2fa = 0.0
-                                twofa_buf = ""
-                                await activate()
-                                text, buttons = await ui.handle("home", False, True)
-                            except PasswordHashInvalidError:
-                                awaiting_2fa = time.monotonic() + 180
-                                text, buttons = keypad_view(
-                                    "", "Incorrect two-step password. Try again or /cancel."
-                                )
-                            except Exception:
-                                awaiting_2fa = 0.0
-                                twofa_buf = ""
-                                raise
-                        await e.respond(
-                            text,
-                            buttons=buttons,
-                            parse_mode=None,
-                            link_preview=False,
-                        )
-                        return
                 if callback and cmd == "close":
                     ui.pending = ui.confirm = None
                     await e.edit(
@@ -408,7 +317,18 @@ async def main():
                         result = await ui.handle("account", True, False)
                 elif callback and cmd in ("login", "qr", "reconnect"):
                     ui.pending = ui.confirm = None
-                    if cmd == "reconnect" and not get(db, "busy"):
+                    if cmd == "reconnect" and get(db, "busy"):
+                        await e.edit(
+                            "Worker is busy. Wait for this cycle to finish before reconnecting.",
+                            buttons=[
+                                [
+                                    Button.inline("Retry reconnect", "reconnect"),
+                                    Button.inline("Dashboard", "home"),
+                                ]
+                            ],
+                        )
+                        return
+                    if cmd == "reconnect":
                         if worker:
                             worker.cancel()
                             await asyncio.gather(worker, return_exceptions=True)
@@ -426,7 +346,7 @@ async def main():
                             OWNER,
                             local_password if GUI or sys.stdin.isatty() else None,
                         )
-                    elif not ready and cmd == "login":
+                    elif not ready and cmd == "login" and ui.local_login:
                         await admin.send_message(
                             OWNER,
                             "Complete login on the host. Never send passwords here.",
@@ -437,9 +357,10 @@ async def main():
                         await activate()
                         result = await ui.handle("home", True, True)
                     else:
-                        awaiting_2fa = time.monotonic() + 180
-                        twofa_buf = ""
-                        result = keypad_view(twofa_buf)
+                        result = ui.page(
+                            "Login incomplete. For two-step verification, stop the service and run python app.py --login in a private terminal. Never send passwords here.",
+                            [[Button.inline("Account", "account")]],
+                        )
                 else:
                     result = await ui.handle(cmd, callback, online)
                 if result is None:
@@ -468,6 +389,12 @@ async def main():
                 )
             except MessageNotModifiedError:
                 pass
+            except RPCError:
+                if not callback:
+                    raise
+                await e.respond(
+                    text, buttons=buttons, parse_mode=None, link_preview=False
+                )
 
     try:
         await admin.run_until_disconnected()

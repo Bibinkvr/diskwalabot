@@ -60,6 +60,7 @@ async def latest(client, src):
 
 
 def start(db, rid, lo, hi):
+    db.execute("DELETE FROM settings WHERE key=?", (f"history-stop:{rid}",))
     db.execute(
         """UPDATE routes SET lo=?,hi=?,pos=?,scanned=0,ignored=0,
                generation=generation+1,paused=0 WHERE id=?""",
