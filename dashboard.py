@@ -577,9 +577,40 @@ class Dashboard(RoutePanel):
                     [b("User destinations", "book user")],
                     [b("Scan all sources", "confirm scanall 0")],
                 ]
-            for r in db.execute(
-                "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 6,)
-            ):
+            page_routes = list(
+                db.execute(
+                    "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 6,)
+                )
+            )
+            if online and op in ("routes", "stats", "monitor"):
+                for idx, r in enumerate(page_routes):
+                    if r["src_title"] and r["dst_title"]:
+                        continue
+                    src_t, dst_t = r["src_title"], r["dst_title"]
+                    if not src_t:
+                        try:
+                            ent = await self.user.get_entity(r["src"])
+                            t = getattr(ent, "title", None)
+                            if isinstance(t, str) and t:
+                                src_t = t
+                        except Exception:
+                            pass
+                    if not dst_t:
+                        try:
+                            ent = await self.user.get_entity(r["dst"])
+                            t = getattr(ent, "title", None)
+                            if isinstance(t, str) and t:
+                                dst_t = t
+                        except Exception:
+                            pass
+                    if src_t != r["src_title"] or dst_t != r["dst_title"]:
+                        with db:
+                            db.execute(
+                                "UPDATE routes SET src_title=?,dst_title=? WHERE id=?",
+                                (src_t, dst_t, r["id"]),
+                            )
+                        page_routes[idx] = self.route(r["id"])
+            for r in page_routes:
                 if op == "routes" and not r["parent"]:
                     lines.append(
                         f"{route_name(r)} • {prepared(db, r['id'])}/{r['capacity']} prepared"
