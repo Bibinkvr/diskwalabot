@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import os
 import secrets
 import sys
@@ -249,7 +250,10 @@ async def main():
                 return
 
     awaiting_bot = {}
+    awaiting_pin = {}
+    pin_fails = {}
     pending_clones = {}
+    CLONE_PIN = os.getenv("CLONE_PIN", "").strip()
 
     @admin.on(events.NewMessage(incoming=True))
     @admin.on(events.CallbackQuery())
@@ -265,21 +269,36 @@ async def main():
                     await e.answer()
                 data = e.data.decode()
                 if data == "selfbot_start":
+                    if not CLONE_PIN:
+                        await e.edit(
+                            "Self-service bot cloning is currently disabled.",
+                            parse_mode=None,
+                        )
+                        return
                     if len(clones.profiles()) >= clones.max_clones() and f"u_{uid}" not in clones.profiles():
                         await e.edit(
                             "Sorry, the maximum number of bot clones is currently reached.",
                             parse_mode=None,
                         )
                         return
-                    awaiting_bot[uid] = time.monotonic() + 300
+                    fails, locked_until = pin_fails.get(uid, (0, 0.0))
+                    if locked_until > time.monotonic():
+                        await e.edit(
+                            "Too many wrong PIN attempts. Try again later.",
+                            parse_mode=None,
+                        )
+                        return
+                    awaiting_bot.pop(uid, None)
+                    awaiting_pin[uid] = time.monotonic() + 300
                     await e.edit(
-                        "Create a bot with @BotFather, then send its BOT_TOKEN here.\n"
+                        "Enter the security PIN to continue.\n"
                         "Your message will be deleted immediately.\n"
                         "Send /cancel to abort.",
                         buttons=[[Button.inline("Cancel", "selfbot_cancel")]],
                         parse_mode=None,
                     )
                 elif data == "selfbot_cancel":
+                    awaiting_pin.pop(uid, None)
                     awaiting_bot.pop(uid, None)
                     await e.edit(
                         "Cancelled.",
@@ -288,6 +307,50 @@ async def main():
                     )
                 return
             text_in = (e.raw_text or "").strip()
+            if uid in awaiting_pin:
+                if time.monotonic() > awaiting_pin[uid]:
+                    awaiting_pin.pop(uid, None)
+                    await e.respond("PIN prompt expired. Send /connect to try again.", parse_mode=None)
+                    return
+                if text_in.lower() in ("/cancel", "cancel"):
+                    awaiting_pin.pop(uid, None)
+                    await e.respond(
+                        "Cancelled.",
+                        buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                        parse_mode=None,
+                    )
+                    return
+                with suppress(RPCError, OSError):
+                    await e.delete()
+                if not CLONE_PIN or not hmac.compare_digest(text_in, CLONE_PIN):
+                    fails, _ = pin_fails.get(uid, (0, 0.0))
+                    fails += 1
+                    if fails >= 5:
+                        awaiting_pin.pop(uid, None)
+                        pin_fails[uid] = (0, time.monotonic() + 900)
+                        await e.respond(
+                            "Too many wrong PIN attempts. Locked for 15 minutes.",
+                            parse_mode=None,
+                        )
+                    else:
+                        pin_fails[uid] = (fails, 0.0)
+                        await e.respond(
+                            f"Incorrect security PIN ({5 - fails} tries left). Try again or send /cancel.",
+                            parse_mode=None,
+                        )
+                    return
+                awaiting_pin.pop(uid, None)
+                pin_fails.pop(uid, None)
+                awaiting_bot[uid] = time.monotonic() + 300
+                await e.respond(
+                    "PIN verified.\n"
+                    "Create a bot with @BotFather, then send its BOT_TOKEN here.\n"
+                    "Your message will be deleted immediately.\n"
+                    "Send /cancel to abort.",
+                    buttons=[[Button.inline("Cancel", "selfbot_cancel")]],
+                    parse_mode=None,
+                )
+                return
             if uid in awaiting_bot:
                 if time.monotonic() > awaiting_bot[uid]:
                     awaiting_bot.pop(uid, None)
