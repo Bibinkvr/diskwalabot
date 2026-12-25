@@ -52,6 +52,29 @@ class NoVerifiedReply(Exception):
     pass
 
 
+class ConversionFailed(Exception):
+    pass
+
+
+def is_conversion_failed(batch, sent_id):
+    return any(
+        not m.out
+        and m.reply_to_msg_id == sent_id
+        and any(
+            x in (m.raw_text or "").lower()
+            for x in (
+                "conversion failed",
+                "could not convert",
+                "unable to convert",
+                "link is invalid",
+                "file is unavailable",
+            )
+        )
+        and not links([m])
+        for m in batch
+    )
+
+
 class SourceChanged(Exception):
     pass
 
@@ -181,6 +204,8 @@ async def convert_post(
             for m in existing
         ):
             raise StorageFull()
+        if is_conversion_failed(existing, request_id):
+            raise ConversionFailed()
         match = select_reply_multi(existing, request_id, provider, urls, original)
         if match:
             return match
@@ -205,6 +230,8 @@ async def convert_post(
             for m in batch
         ):
             raise StorageFull()
+        if is_conversion_failed(batch, sent_id):
+            raise ConversionFailed()
         match = select_reply_multi(batch, sent_id, provider, urls, original)
         if match:
             return match
@@ -230,6 +257,8 @@ async def convert(
             for m in existing
         ):
             raise StorageFull()
+        if is_conversion_failed(existing, request_id):
+            raise ConversionFailed()
         match = select_reply(existing, request_id, provider, url, original)
         if match:
             return match
@@ -260,6 +289,8 @@ async def convert(
             for m in batch
         ):
             raise StorageFull()
+        if is_conversion_failed(batch, sent_id):
+            raise ConversionFailed()
         match = select_reply(batch, sent_id, provider, url, original)
         if match:
             result, primary = match
