@@ -2,7 +2,7 @@
 
 [Back to README](README.md)
 
-Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and leaves publishing to the dashboard bot. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
+Manage authorized Telegram channels from a private, owner-only dashboard. The user account reads sources, contacts the selected DiskWala and TeraBox converters, and uses the dashboard bot for publishing by default. SQLite stores the queue, schedules and preferences. The admin bot controls the worker.
 
 [First launch](#first-launch) · [Features](#features) · [Conversion flow](#conversion-flow) · [Live and historical posts](#live-and-historical-posts) · [Inline dashboard](#inline-dashboard) · [Button paths](#button-paths)
 
@@ -20,13 +20,32 @@ The bot publishes text and uploads permitted media under its own identity. The w
 |---|---|
 | Automatic link detection | Finds supported URLs in text, captions, embedded links and URL buttons. Posts without a recognized link are skipped. |
 | Two conversion paths | DiskWala and TeraBox use separate [converter pools](#converter-pools). A mixed post waits for all its links to convert before publishing. |
-| Independent routes | Each source and destination pair has its own queue records, schedule, filters and limits. One source can feed multiple destinations. |
+| Independent routes | Each source keeps its own queue records. A named group shares its schedule, filters and limits. One source can feed multiple destinations. |
 | Live monitoring and backfill | Scan new posts while importing older posts from a selected ID, an inclusive range or the full history. Pause history independently. |
 | Media and captions | Supports photos, videos, documents and albums. Keep matching caption lines on single forwarded posts, add headers and footers, or remove selected text. [See what gets shared](#what-leaves-the-account). |
 | Scheduled publishing | Prepare conversions ahead of time, then publish at fixed intervals or daily slots. Posting windows can cross midnight. |
 | Quotas and rotation | Set daily conversion and publishing limits per route, share a conversion cap across a source, and rotate among eligible sources and converter bots. |
 | Recovery and duplicate checks | SQLite saves scan positions, converted results and delivery states. Rescanning the same post or album on the same route preserves its delivery record. |
 | Owner controls | Use inline channel pickers, numeric keypads, queue review, connection checks, statistics, [clone profiles](#private-clone-profiles) and [session protection](#session-protection). |
+
+## Grouped routes and Auto-Pilot
+
+1. Open **Manage routes → Sources** and register each readable source. Register bot destinations under **Destinations**. Select **Bot →** beside a saved source, then choose a destination. This creates a paused route that includes history. Existing routes can also serve as the primary route.
+2. Pause the relay and let active jobs finish. Open **Manage routes → your route → Route settings & sources**. Choose **Rename** and **Edit sources**. Add saved sources or attach standalone routes to the same destination. Each new source imports history. Existing sources keep their cursors, jobs and delivery records.
+3. Use **Capacity** to choose 1–40 prepared posts. **Auto-Pilot** fills available slots before posting time. It starts off on existing routes. Turn it on and enable the route, then resume the relay. The normal schedule still applies to delivery. A full prepared queue stops advance conversion while scanning continues. The default daily conversion budget is 40 for the entire group.
+4. Check **Prepared queue** for source names and message IDs in preparation order. The home screen estimates the next posting slot. Actual delivery depends on eligible work, permissions, quotas and Telegram cooldowns.
+
+The converter takes one eligible post per source in rotation. It skips empty and paused sources. Each group has independent scanning and publishing tasks. Conversion requests share a lock so one converter conversation finishes before another starts. Different destinations can publish concurrently.
+
+Removing a source keeps its jobs on a paused standalone route. Removing the primary source promotes another enabled source. Conversions and sends already used still count toward today's group budget. A stopped or paused history scan can delay its own prepared posts. Review held jobs if they occupy queue space.
+
+**Fetch by link** accepts a public or private Telegram post URL from a configured source. For example, send `https://t.me/example/123 10` for up to ten eligible posts from ID 123. A bounded request checks up to 1,000 messages, accepts counts of 1–40 and leaves existing cursors intact. Without a count, a new history scan begins at that ID and continues through the current latest post.
+
+**Publishing identity** defaults to the dashboard bot. To post through your signed-in account, select **Publisher → Confirm** in route settings, or register a **User destination** and choose **User →** when creating a paused route. This applies to the entire group, including prepared posts. The selected sender must have posting permission. A permission failure never switches identities automatically.
+
+The relay stores account-specific Telegram peer details in the local database and refreshes them on startup. Protect the database with the same care as session files. For single forwarded posts it stores verified reply IDs, including matching photo or document album members. If scheduled media disappears or changes identity, the job is held. Unrelated replies are excluded.
+
+Before upgrading, stop the process and back up the data directory. The schema upgrades on startup. Existing routes keep their schedules and remain independent until grouped.
 
 ## Conversion flow
 
@@ -103,7 +122,7 @@ Stop the old process and back up the complete data directory and .env privately.
 | Global config | Manage shared headers, footers, text removal, trusted converter pools and maintenance. |
 | Owner tools | Manage separate clone processes, review connections, or maintain the database. |
 
-Open a route to switch monitoring, preconversion or instant publishing on and off. **Instant send bypasses both posting windows and intervals** while honoring quotas. The Instant interval preset retains a five-second delay. Convert queue now prepares jobs for that route until the pending work drains. A cached post reuses the source media with the saved converted caption. The worker rechecks source URLs before delivery. A changed or missing source is held or retired. Pausing does not recall an outgoing Telegram request.
+Open a route to switch monitoring, preconversion or instant publishing on and off. **Instant send bypasses both posting windows and intervals** while honoring quotas. The Instant interval preset retains a five-second delay. Convert queue now prepares jobs for that route until the pending work drains. A cached post reloads verified converter media when available or uses the original media selected during conversion. The worker rechecks source URLs before delivery. A changed or missing source is held or retired. Pausing does not recall an outgoing Telegram request.
 
 Time windows accept 24-hour times such as `22:00-06:00`. For exact slots choose Custom interval / slots. Daily limits reset at local midnight in TIMEZONE. Each converted post counts once, including multi-link posts. Shared source caps sum conversion counts across that source’s current routes. A limit of 0 disables the cap. Limits count posts, not external API calls. Converter errors and Telegram flood waits can delay processing. A matched storage-full error pauses the worker until the owner resolves it and taps Reset.
 

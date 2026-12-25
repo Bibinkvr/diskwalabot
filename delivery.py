@@ -31,7 +31,9 @@ async def resolve(client, name, destination=False):
         raise PermissionError("Choose a Telegram channel or supergroup.")
     if destination:
         rights = entity.admin_rights
-        if not rights or entity.left or (entity.broadcast and not rights.post_messages):
+        if not entity.creator and (
+            not rights or entity.left or (entity.broadcast and not rights.post_messages)
+        ):
             raise BotAccessRequired(
                 "Give the dashboard bot admin access with Post Messages in the destination."
             )
@@ -61,7 +63,7 @@ class Publisher:
             if not isinstance(
                 item, (types.MessageMediaPhoto, types.MessageMediaDocument)
             ):
-                raise ValueError("Unsupported media")
+                raise TypeError("Unsupported media")
             ext = utils.get_extension(item) or ".bin"
             if not re.fullmatch(r"\.[a-zA-Z0-9]{1,10}", ext):
                 ext = ".bin"
@@ -79,3 +81,51 @@ class Publisher:
 
     async def send_file(self, *args, **kwargs):
         return await self.bot.send_file(*args, **kwargs)
+
+
+async def remember(db, client, role, entity, account=None):
+    if account is None:
+        account = (await client.get_me()).id
+    peer = utils.get_peer_id(entity)
+    with db:
+        db.execute(
+            """INSERT OR REPLACE INTO peers(role,peer,title,username,entity,access_hash,account,kind)
+          VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                role,
+                peer,
+                entity.title,
+                entity.username,
+                entity.id,
+                entity.access_hash,
+                account,
+                "channel" if entity.broadcast else "supergroup",
+            ),
+        )
+        col = "src" if role == "source" else "dst"
+        db.execute(
+            f"UPDATE routes SET {col}_title=? WHERE {col}=?", (entity.title, peer)
+        )
+    return peer
+
+
+async def refresh_peers(db, user, bot):
+    accounts = {}
+    for row in db.execute("SELECT * FROM peers").fetchall():
+        destination = row["role"] != "source"
+        client = bot if row["role"] == "destination" else user
+        try:
+            if client not in accounts:
+                accounts[client] = (await client.get_me()).id
+            if row["access_hash"] and row["account"] == accounts[client]:
+                # Restore this account's own cached peer, including encrypted sessions.
+                client.session.process_entities(
+                    [types.InputPeerChannel(row["entity"], row["access_hash"])]
+                )
+            entity = await resolve(client, row["peer"], destination)
+            if utils.get_peer_id(entity) == row["peer"]:
+                await remember(db, client, row["role"], entity, accounts[client])
+        except errors.FloodWaitError:
+            raise
+        except (ValueError, PermissionError, errors.RPCError):
+            continue

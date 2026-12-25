@@ -20,6 +20,8 @@ from controls import (
     window,
 )
 from core import URL, kind, next_time
+from groups import prepared, upcoming
+from route_panel import RoutePanel
 from worker import ZONE, pool
 
 
@@ -40,6 +42,10 @@ def nav(page, total, action, size=6):
 
 
 def route_name(r):
+    if r["label"]:
+        return f"#{r['id']}  {r['label']}"
+    if r["parent"]:
+        return f"#{r['id']} • Source {r['src']} in #{r['parent']}"
     return f"#{r['id']}  {str(r['src_title'] or r['src'])[:18]} → {str(r['dst_title'] or r['dst'])[:18]}"
 
 
@@ -58,7 +64,7 @@ def counts(db, rid=0):
     )
 
 
-class Dashboard:
+class Dashboard(RoutePanel):
     def __init__(self, db, user, command, channel, clones=None, *, bot):
         self.bot = bot
         self.db, self.user, self.command, self.channel, self.clones = (
@@ -93,9 +99,17 @@ class Dashboard:
         def key(label, code):
             return b(label, f"field {self.form_token} {code}")
 
-        if action in ("source", "destination"):
+        if action in ("source", "destination", "register"):
             rows.append([key("Choose from my channels", "pick0")])
-        if action in ("first", "range", "limits", "speed", "window", "shared"):
+        if action in (
+            "first",
+            "range",
+            "limits",
+            "speed",
+            "window",
+            "shared",
+            "capacity",
+        ):
             rows.extend(
                 [[key(n, n) for n in digits] for digits in ("123", "456", "789")]
             )
@@ -123,6 +137,7 @@ class Dashboard:
         if key.startswith("pick"):
             page = int(key[4:])
             destination = action.startswith("destination")
+            registry_dest = action in ("register destination", "register user")
             dialogs = [
                 d
                 for d in await self.user.get_dialogs()
@@ -130,7 +145,7 @@ class Dashboard:
                 and (
                     d.id != int(action.split()[1])
                     if destination
-                    else not getattr(d.entity, "noforwards", False)
+                    else registry_dest or not getattr(d.entity, "noforwards", False)
                 )
             ]
             prefix = "field " + token + " "
@@ -147,7 +162,7 @@ class Dashboard:
                 rows.append(navrow)
             rows.append([b("Cancel", self.back)])
             return (
-                "Select a channel or send its ID. Destination access is checked using the dashboard bot."
+                "Select a channel or send its ID. Posting rights are checked for the selected sender."
                 if dialogs
                 else "No eligible channels found. Send the channel ID or username."
             ), rows
@@ -230,6 +245,8 @@ class Dashboard:
         db = self.db
         op, *args = action.split()
         rid = int(args[0]) if args and args[0].isdigit() else 0
+        if op in ("register", "capacity", "rename", "fetchlink"):
+            return await self.route_input(op, args, value)
         if op == "newprofile" and self.clones:
             self.clones.create(value)
             return self.page(
@@ -373,6 +390,8 @@ class Dashboard:
         if op in {
             "scanall",
             "archiveconfirmed",
+            "unpin",
+            "switchsender",
             "wipe",
             "delete",
             "routesclear",
@@ -420,14 +439,45 @@ class Dashboard:
                 "Connect your Telegram account to continue.",
                 [[b("Connect account", "account")]],
             )
+        if op in (
+            "book",
+            "register",
+            "forget",
+            "pickdst",
+            "pair",
+            "info",
+            "group",
+            "members",
+            "unpin",
+            "preview",
+            "bind",
+            "join",
+            "leave",
+            "mode",
+            "switchsender",
+            "pilot",
+            "capacity",
+            "rename",
+            "fetchlink",
+        ):
+            if not online and op in (
+                "register",
+                "pair",
+                "bind",
+                "switchsender",
+                "fetchlink",
+            ):
+                return self.page("Connect your account first.", [], "account")
+            return await self.panel(op, args, online, nav)
         if op == "home":
             total, active, c, f = db.execute(
-                "SELECT count(*),sum(enabled),sum(converted),sum(published) FROM routes"
+                "SELECT count(*),sum(enabled),(SELECT sum(converted) FROM routes),(SELECT sum(published) FROM routes) FROM routes WHERE parent=0"
             ).fetchone()
             wait = max(0, int(get(db, "wait_until") - time.time()))
             text = f"DiskWala Relay  •  {ZONE}\n\nRoutes  {active or 0}/{total} active\nToday  {c or 0} converted   ·   {f or 0} sent\n{counts(db)}"
+            text += "\n" + upcoming(db)
             full = db.execute(
-                "SELECT count(*) FROM routes WHERE enabled AND climit>0 AND converted>=climit"
+                "SELECT count(*) FROM effective WHERE parent=0 AND enabled AND climit>0 AND converted>=climit"
             ).fetchone()[0]
             if full:
                 text += f"\nRoutes at conversion limit: {full}. Scanning continues until reset at midnight."
@@ -509,11 +559,20 @@ class Dashboard:
                 rows = [
                     [b("＋ Add route", "source"), b("Bulk add", "bulk")],
                     [b("Channel IDs", "chats"), b("Route sets", "export")],
+                    [
+                        b("Sources", "book source"),
+                        b("Destinations", "book destination"),
+                    ],
+                    [b("User destinations", "book user")],
                     [b("Scan all sources", "confirm scanall 0")],
                 ]
             for r in db.execute(
                 "SELECT * FROM routes ORDER BY id LIMIT 6 OFFSET ?", (page * 6,)
             ):
+                if op == "routes" and not r["parent"]:
+                    lines.append(
+                        f"{route_name(r)} • {prepared(db, r['id'])}/{r['capacity']} prepared"
+                    )
                 if op == "export":
                     lines.append(f"{r['src']} {r['dst']}")
                     continue
@@ -549,11 +608,33 @@ class Dashboard:
             )
         if op in ("route", "progress"):
             r = self.route(rid)
+            if not r["parent"]:
+                r = db.execute("SELECT * FROM effective WHERE id=?", (rid,)).fetchone()
             text = (
                 f"{route_name(r)}\n{r['src']} → {r['dst']}\n{counts(db, rid)}\n"
                 f"Today  C {r['converted']}/{r['climit'] or '∞'}  •  F {r['published']}/{r['flimit'] or '∞'}\n"
                 f"Schedule  {r['schedule']}  •  {r['hours'] or 'all day'}\n{r['error']}"
             )
+            if op == "route" and r["parent"]:
+                return self.page(
+                    text + f"\nUses settings from route #{r['parent']}",
+                    [
+                        [
+                            b("Group settings", f"group {r['parent']}"),
+                            b("Old posts", f"progress {rid}"),
+                        ],
+                        [
+                            b(
+                                "Pause source" if r["enabled"] else "Enable source",
+                                f"{'pause' if r['enabled'] else 'resume'} {rid}",
+                            ),
+                            b("Jobs", f"queue 0 {rid}"),
+                        ],
+                    ],
+                    "routes",
+                )
+            if op == "route":
+                text += f"\nPrepared {prepared(db, rid)}/{r['capacity']} • Publisher {'User' if r['as_user'] else 'Bot'}"
             if r["instant_c"] == 2:
                 text += "\nOne-time conversion is active."
             if op == "progress":
@@ -607,6 +688,10 @@ class Dashboard:
                     [
                         b("Filters & caption", f"filters {rid}"),
                         b("Jobs", f"queue 0 {rid}"),
+                    ],
+                    [
+                        b("Route settings & sources", f"group {rid}"),
+                        b("Fetch by link", f"fetchlink {rid}"),
                     ],
                     [b("Disconnect", f"confirm delete {rid}")],
                 ],
@@ -941,6 +1026,7 @@ class Dashboard:
                 )
                 + {
                     "scanall": "Queue eligible old posts for all active routes. Existing deliveries stay recorded. Paused routes are unchanged.",
+                    "unpin": "The next enabled source becomes primary. The old source and its jobs become a paused route.",
                     "retry": "Check the destination first to avoid duplicate delivery.",
                     "delete": "Remove this route and all its job records.",
                     "statsreset": "Only reporting totals reset. Daily quotas remain.",
@@ -966,10 +1052,12 @@ class Dashboard:
         if op == "probe":
             r = self.route(rid)
             await self.channel(self.user, str(r["src"]))
-            await self.channel(self.bot, str(r["dst"]), True)
+            await self.channel(
+                self.user if r["as_user"] else self.bot, str(r["dst"]), True
+            )
             src, dst = (
                 await self.user.get_entity(r["src"]),
-                await self.bot.get_entity(r["dst"]),
+                await (self.user if r["as_user"] else self.bot).get_entity(r["dst"]),
             )
             with db:
                 db.execute(
@@ -1085,6 +1173,17 @@ class Dashboard:
                         "Pause relay and wait for the current worker cycle to finish first.",
                         [],
                     )
+                if (
+                    op == "delete"
+                    and db.execute(
+                        "SELECT 1 FROM routes WHERE parent=?", (rid,)
+                    ).fetchone()
+                ):
+                    return self.page(
+                        "Remove additional sources before disconnecting the primary route.",
+                        [],
+                        f"group {rid}",
+                    )
                 if op == "statsreset":
                     put(db, "since", time.time())
                 elif op == "clear":
@@ -1104,6 +1203,7 @@ class Dashboard:
                             "DELETE FROM settings WHERE (key LIKE 'format:%' AND key!='format:0') OR key LIKE 'history-stop:%' OR key LIKE 'source:%'"
                         )
                     if op == "wipe":
+                        db.execute("DELETE FROM peers")
                         db.execute("DELETE FROM link_index")
                         db.execute("DELETE FROM settings")
                         for key, val in (("last", 0), ("burst", 0), ("paused", 1)):

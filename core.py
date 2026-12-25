@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from backlog import migrate
 from controls import get, inside, local
 from dedup import install
+from groups import install_groups
 
 URL = re.compile(r"""https?://[^\s<>"'\u200b]+""", re.IGNORECASE)
 DOMAINS = {
@@ -126,41 +127,60 @@ def database(path):
     """)
     migrate(db)
     install(db)
+    install_groups(db)
     return db
 
 
-def choose(db, now):
+def choose(db, now, root=0, lane="any"):
     if get(db, "paused") or get(db, "storage"):
         return None
     clock = local(now).strftime("%H:%M")
     db.create_function("inside", 2, inside)
     return db.execute(
         """WITH usage AS (SELECT src, sum(converted) used FROM routes GROUP BY src), candidates AS (
-        SELECT j.id AS job,j.ids,j.history,j.attempts,j.payload,r.*,usage.used,coalesce(s.value,0) AS shared,
+        SELECT j.id AS job,j.ids,j.history,j.attempts,j.payload,j.sequence,j.responses,r.*,coalesce(o.filled,0) AS filled,usage.used,coalesce(s.value,0) AS shared,
           ((r.flimit=0 OR r.published<r.flimit) AND
            (r.instant_f OR (r.due<=? AND inside(r.hours,?)))) AS deliver
-          FROM routes r JOIN jobs j ON j.route=r.id
+          FROM effective r LEFT JOIN occupancy o ON o.root=r.root JOIN jobs j ON j.route=r.id
           JOIN usage ON usage.src=r.src LEFT JOIN settings s ON s.key='source:'||r.src
-          WHERE r.enabled=1 AND j.missing=0
+          WHERE r.enabled=1 AND j.missing=0 AND (?=0 OR r.root=?)
+          AND (?='any' OR (?='send')=(j.payload!=''))
           AND (j.state='ready' OR (j.state='failed' AND j.retry_at>0 AND j.retry_at<=?))
           AND (j.history=0 OR r.paused=0))
         SELECT * FROM candidates WHERE
         (payload!='' AND deliver) OR
-        (payload='' AND (shared=0 OR used<shared) AND (climit=0 OR converted<climit) AND (deliver OR instant_c OR ? OR (? AND (climit>0 OR shared>0))))
-        ORDER BY history != ((SELECT value FROM settings WHERE key='burst')>=4),
+        (payload='' AND filled<capacity AND (shared=0 OR used<shared) AND (climit=0 OR converted<climit) AND (deliver OR pilot OR instant_c OR ? OR (? AND (climit>0 OR shared>0))))
+        ORDER BY payload='',CASE WHEN payload!='' THEN sequence END,
+        CASE WHEN ?!=0 THEN id<=turn END,CASE WHEN ?!=0 THEN id END,
+        history != ((SELECT value FROM settings WHERE key='burst')>=4),
         src >= (SELECT value FROM settings WHERE key='last'),src DESC, payload='' ,job LIMIT 1""",
         (
             now,
             clock,
+            root,
+            root,
+            lane,
+            lane,
             now,
             get(db, "batch") == 1,
             get(db, "batch") == 2,
+            root,
+            root,
         ),
     ).fetchone()
 
 
 def ingest(
-    db, route, messages, now, full=False, *, history=False, end=None, excluded=()
+    db,
+    route,
+    messages,
+    now,
+    full=False,
+    *,
+    history=False,
+    end=None,
+    excluded=(),
+    manual=False,
 ):
     column = "pos" if history else "cursor"
     complete = not full
@@ -188,11 +208,13 @@ def ingest(
                     "INSERT INTO jobs(route,tag,ids,history) VALUES(?,?,?,?) ON CONFLICT(route,tag) DO UPDATE SET state='ready',attempts=0 WHERE jobs.state='stopped' AND jobs.missing=0",
                     (route, tag, ",".join(str(m.id) for m in group), int(history)),
                 )
+            if manual:
+                continue
             db.execute(
                 f"UPDATE routes SET {column}=?,error='',scanned=scanned+?,ignored=ignored+? WHERE id=?",
                 (last.id, int(history), int(history and not eligible), route),
             )
-        if history and complete:
+        if history and complete and not manual:
             db.execute("UPDATE routes SET pos=? WHERE id=?", (end, route))
 
 

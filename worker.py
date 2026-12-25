@@ -28,7 +28,14 @@ from core import (
     render,
 )
 from dedup import available, fingerprint, reserve, skip_duplicate
-from delivery import BotAccessRequired, ProtectedSource, resolve
+from delivery import (
+    BotAccessRequired,
+    ProtectedSource,
+    Publisher,
+    refresh_peers,
+    resolve,
+)
+from groups import prepared
 
 ZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 BOTS = {
@@ -136,6 +143,44 @@ async def convert(client, provider, url, original=None, *, name=None):
             raise StorageFull()
         match = select_reply(batch, sent.id, provider, url, original)
         if match:
+            result, primary = match
+            # Accept only matched replies and their album siblings, never adjacent ads.
+            group = getattr(primary, "grouped_id", None)
+            if group:
+                # Give the remaining album messages a chance to arrive.
+                await asyncio.sleep(1)
+                batch = await client.get_messages(bot, min_id=sent.id, limit=25)
+                updated = select_reply(batch, sent.id, provider, url, original)
+                if not updated or updated[0] != result or updated[1].id != primary.id:
+                    raise NoVerifiedReply()
+                primary = updated[1]
+                match = updated
+            bundle = []
+            for m in sorted(batch, key=lambda x: x.id):
+                if m.out or m.id <= sent.id:
+                    continue
+                same_album = (
+                    group
+                    and m.grouped_id == group
+                    and m.reply_to_msg_id in (None, sent.id)
+                )
+                direct = m.reply_to_msg_id == sent.id
+                if m.id != primary.id and not (same_album or direct):
+                    continue
+                if (
+                    m.id != primary.id
+                    and (m.raw_text or m.buttons or m.entities)
+                    and accepted(m, sent.id, url) != result
+                ):
+                    continue
+                if m.id == primary.id or isinstance(
+                    m.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
+                ):
+                    bundle.append(m)
+            if group and len(bundle) < 2:
+                raise NoVerifiedReply()
+            primary.relay_bundle = bundle
+            primary.relay_bot = getattr(bot, "id", None)
             return match
     raise NoVerifiedReply()
 
@@ -188,7 +233,9 @@ async def scan(client, db, route):
         db.execute("UPDATE routes SET error='' WHERE id=?", (route["id"],))
 
 
-async def publish(client, db, job, publisher):
+async def publish(client, db, job, publisher, prepare_only=False):
+    if job["as_user"]:
+        publisher = Publisher(client)
     await publisher.check(client, job["src"], job["dst"])
     ids = list(map(int, job["ids"].split(",")))
     messages = await client.get_messages(job["src"], ids=ids)
@@ -214,6 +261,8 @@ async def publish(client, db, job, publisher):
     forward = os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
     reply = None
     pairs = []
+    refs = []
+    response_media = []
     if job["payload"]:
         data = json.loads(job["payload"])
         if data["urls"] != list(urls):
@@ -224,6 +273,24 @@ async def publish(client, db, job, publisher):
         if len(saved) != len(sources):
             raise SourceChanged()
         pairs = list(zip(sources, saved))
+        refs = data.get("refs", [])
+        for ref in refs:
+            if not ref["media"]:
+                continue
+            incoming = await client.get_messages(ref["bot"], ids=ref["media"])
+            if [m.id if m else None for m in incoming] != ref["media"]:
+                raise SourceChanged()
+            for m in incoming:
+                if (
+                    m.out
+                    or m.noforwards
+                    or not isinstance(
+                        m.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
+                    )
+                    or list(media_key(m)) != ref["keys"][str(m.id)]
+                ):
+                    raise SourceChanged()
+                response_media.append(m.media)
     else:
         seen = set()
         for url, provider in urls.items():
@@ -231,7 +298,7 @@ async def publish(client, db, job, publisher):
             if key in seen or not available(db, job, key):
                 continue
             seen.add(key)
-            if get(db, "paused"):
+            if blocked(db):
                 return
             entries = names(db, provider, pool(provider))
             for attempt in range(len(entries)):
@@ -255,6 +322,31 @@ async def publish(client, db, job, publisher):
             if result in urls:
                 raise NoVerifiedReply()
             pairs.append((url, result))
+            bundle = getattr(reply, "relay_bundle", [reply])
+            attached = (
+                [
+                    m
+                    for m in bundle
+                    if isinstance(
+                        m.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
+                    )
+                ]
+                if forward
+                else []
+            )
+            if any(m.noforwards for m in attached):
+                raise SourceChanged()
+            response_media.extend(m.media for m in attached)
+            bot_id = getattr(reply, "relay_bot", None)
+            if isinstance(bot_id, int):
+                refs.append(
+                    {
+                        "bot": bot_id,
+                        "ids": [m.id for m in bundle],
+                        "media": [m.id for m in attached],
+                        "keys": {str(m.id): media_key(m) for m in attached},
+                    }
+                )
     media = [
         m.media
         for m in messages
@@ -282,19 +374,21 @@ async def publish(client, db, job, publisher):
                 ),
             )
         ]
-        if isinstance(
-            reply.media, (types.MessageMediaPhoto, types.MessageMediaDocument)
-        ):
-            if reply.noforwards:
-                raise SourceChanged()
-            media = [reply.media]
+    if response_media:
+        if len(response_media) > 10:
+            raise SourceChanged()
+        media = response_media
     with db:
         reset_day(db, time.time())
-        current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
+        current = db.execute(
+            "SELECT * FROM effective WHERE id=?", (job["id"],)
+        ).fetchone()
         if (
             not current
+            or current["root"] != job["root"]
+            or current["as_user"] != job["as_user"]
             or not current["enabled"]
-            or get(db, "paused")
+            or blocked(db)
             or (
                 job["history"]
                 and (current["paused"] or current["generation"] != job["generation"])
@@ -311,7 +405,10 @@ async def publish(client, db, job, publisher):
                 >= cap
             ):
                 return
-            if not can_convert(current):
+            if (
+                not can_convert(current)
+                or prepared(db, job["root"]) >= current["capacity"]
+            ):
                 return
         # Lock before rechecking so separate source routes cannot both claim a link.
         if not db.execute(
@@ -335,29 +432,38 @@ async def publish(client, db, job, publisher):
             skip_duplicate(db, job)
             return
         if not job["payload"]:
-            data = json.dumps({"urls": list(urls), "sources": sources, "body": outputs})
+            data = json.dumps(
+                {"urls": list(urls), "sources": sources, "body": outputs, "refs": refs}
+            )
+            seq = get(db, "sequence") + 1
+            put(db, "sequence", seq)
             if not db.execute(
-                "UPDATE jobs SET payload=?,state='ready',error='',retry_at=0 WHERE id=? AND state IN ('ready','failed')",
-                (data, job["job"]),
+                "UPDATE jobs SET sequence=?,responses=?,payload=?,state='ready',error='',retry_at=0 WHERE id=? AND state IN ('ready','failed')",
+                (seq, json.dumps(refs), data, job["job"]),
             ).rowcount:
                 return
             db.execute(
                 "UPDATE routes SET converted=converted+1 WHERE id=?", (job["id"],)
             )
-        if not can_send(current, time.time()):
+            db.execute("UPDATE routes SET turn=? WHERE id=?", (job["id"], job["root"]))
+        if prepare_only or not can_send(current, time.time()):
             return
-        text = render(current, clean(db, current, outputs))
+        text = render(current, clean(db, dict(current, id=current["root"]), outputs))
         if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
             raise ValueError("Post too long")
     if media:
         await publisher.check(client, job["src"], job["dst"])
         media = await publisher.prepare(client, media)
     with db:
-        current = db.execute("SELECT * FROM routes WHERE id=?", (job["id"],)).fetchone()
+        current = db.execute(
+            "SELECT * FROM effective WHERE id=?", (job["id"],)
+        ).fetchone()
         if (
             not current
+            or current["root"] != job["root"]
+            or current["as_user"] != job["as_user"]
             or not can_send(current, time.time())
-            or get(db, "paused")
+            or blocked(db)
             or (job["history"] and current["paused"])
         ):
             return
@@ -382,13 +488,14 @@ async def publish(client, db, job, publisher):
             "UPDATE jobs SET state='done',error='',payload='',finished=? WHERE id=?",
             (time.time(), job["job"]),
         )
+        db.execute("UPDATE routes SET published=published+1 WHERE id=?", (job["id"],))
         db.execute(
-            "UPDATE routes SET published=published+1,due=? WHERE id=?",
-            (next_time(current["schedule"], time.time(), ZONE), job["id"]),
+            "UPDATE routes SET due=? WHERE id=?",
+            (next_time(current["schedule"], time.time(), ZONE), job["root"]),
         )
 
 
-async def tick(client, db, publisher):
+async def tick(client, db, publisher, root=0, lane="any"):
     now = time.time()
     with db:
         reset_day(db, now)
@@ -406,7 +513,7 @@ async def tick(client, db, publisher):
                     "UPDATE routes SET due=? WHERE id=?",
                     (next_time(r["schedule"], now, ZONE), r["id"]),
                 )
-    job = choose(db, now)
+    job = choose(db, now, root, lane)
     if not job:
         return
     with db:
@@ -416,7 +523,7 @@ async def tick(client, db, publisher):
             (job["history"],),
         )
     try:
-        await publish(client, db, job, publisher)
+        await publish(client, db, job, publisher, lane == "fill")
     except (ProtectedSource, BotAccessRequired) as exc:
         with db:
             db.execute(
@@ -445,51 +552,119 @@ async def tick(client, db, publisher):
         )
 
 
+def blocked(db):
+    return (
+        get(db, "paused") or get(db, "storage") or get(db, "wait_until") > time.time()
+    )
+
+
 async def run(client, db, publisher):
-    last_scan = last_audit = 0
-    while True:
-        wait = get(db, "wait_until") - time.time()
-        if get(db, "paused") or get(db, "storage") or wait > 0:
-            await asyncio.sleep(3)
-            continue
-        with db:
-            put(db, "busy", 1)
-        try:
-            if not client.is_connected():
-                await client.connect()
-            if time.time() - last_scan >= 30:
-                for route in db.execute(
-                    "SELECT * FROM routes WHERE enabled"
+    # Single process guard in app.py. Serialize converter conversations across routes.
+    converters = asyncio.Lock()
+    workers = {}
+    locks = {}
+    refreshed = False
+
+    async def cycle(root, lane):
+        last_audit = 0
+        while True:
+            if not db.execute(
+                "SELECT 1 FROM routes WHERE id=? AND parent=0 AND enabled", (root,)
+            ).fetchone():
+                return
+            if blocked(db):
+                await asyncio.sleep(2)
+                continue
+            with db:
+                put(db, "busy", get(db, "busy") + 1)
+            try:
+                if lane == "scan":
+                    audit = time.time() - last_audit >= 300
+                    for route in db.execute(
+                        "SELECT * FROM effective WHERE enabled AND root=? ORDER BY id",
+                        (root,),
+                    ).fetchall():
+                        if blocked(db):
+                            break
+                        try:
+                            await resolve(client, route["src"])
+                            await scan(client, db, route)
+                            if audit:
+                                await reconcile(client, db, route)
+                        except errors.FloodWaitError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - keep other routes running
+                            with db:
+                                db.execute(
+                                    "UPDATE routes SET error=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END WHERE id=?",
+                                    (
+                                        type(exc).__name__,
+                                        int(isinstance(exc, ProtectedSource)),
+                                        route["id"],
+                                    ),
+                                )
+                    if audit:
+                        last_audit = time.time()
+                else:
+                    async with converters if lane == "fill" else locks[root]:
+                        if not blocked(db):
+                            await tick(client, db, publisher, root, lane)
+            except errors.FloodWaitError as exc:
+                with db:
+                    put(
+                        db,
+                        "wait_until",
+                        max(get(db, "wait_until"), int(time.time() + exc.seconds + 2)),
+                    )
+            except Exception as exc:  # noqa: BLE001 - keep other routes running
+                with db:
+                    db.execute(
+                        "UPDATE routes SET error=? WHERE id=?",
+                        (type(exc).__name__, root),
+                    )
+            finally:
+                with db:
+                    put(db, "busy", max(0, get(db, "busy") - 1))
+            await asyncio.sleep({"scan": 30, "fill": 5, "send": 5}[lane])
+
+    try:
+        while True:
+            if not blocked(db):
+                try:
+                    if not client.is_connected():
+                        await client.connect()
+                    if not refreshed:
+                        with db:
+                            put(db, "busy", get(db, "busy") + 1)
+                        try:
+                            await refresh_peers(db, client, publisher.bot)
+                            refreshed = True
+                        finally:
+                            with db:
+                                put(db, "busy", max(0, get(db, "busy") - 1))
+                except errors.FloodWaitError as exc:
+                    with db:
+                        put(db, "wait_until", int(time.time() + exc.seconds + 2))
+                    continue
+                except (OSError, errors.RPCError):
+                    await asyncio.sleep(5)
+                    continue
+                for key, task in list(workers.items()):
+                    if task.done():
+                        del workers[key]
+                        if not any(k[0] == key[0] for k in workers):
+                            locks.pop(key[0], None)
+                for row in db.execute(
+                    "SELECT id FROM routes WHERE enabled AND parent=0"
                 ).fetchall():
-                    if get(db, "paused"):
-                        break
-                    try:
-                        await resolve(client, route["src"])
-                        await scan(client, db, route)
-                        if time.time() - last_audit >= 300:
-                            await reconcile(client, db, route)
-                    except ProtectedSource:
-                        with db:
-                            db.execute(
-                                "UPDATE routes SET enabled=0,error='ProtectedSource' WHERE id=?",
-                                (route["id"],),
-                            )
-                    except errors.FloodWaitError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - isolate each job and expose only the error type
-                        with db:
-                            db.execute(
-                                "UPDATE routes SET error=? WHERE id=?",
-                                (type(exc).__name__, route["id"]),
-                            )
-                last_scan = time.time()
-                if last_scan - last_audit >= 300:
-                    last_audit = last_scan
-            await tick(client, db, publisher)
-        except errors.FloodWaitError as e:
-            with db:
-                put(db, "wait_until", int(time.time() + e.seconds + 2))
-        finally:
-            with db:
-                put(db, "busy", 0)
-        await asyncio.sleep(5)
+                    root = row[0]
+                    locks.setdefault(root, asyncio.Lock())
+                    for lane in ("scan", "fill", "send"):
+                        key = (root, lane)
+                        if key not in workers or workers[key].done():
+                            workers[key] = asyncio.create_task(cycle(root, lane))
+            await asyncio.sleep(2)
+    finally:
+        for task in workers.values():
+            task.cancel()
+        await asyncio.gather(*workers.values(), return_exceptions=True)

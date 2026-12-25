@@ -68,10 +68,10 @@ def clean(db, r, outputs):
     global_rules = options(db, 0)
     rules = global_rules.get("remove", []) + options(db, r["id"]).get("remove", [])
     body = "\n".join(outputs)
-    parts = re.split(r"(https?://\S+)", body, flags=re.I)
+    parts = re.split(r"(https?://\S+)", body, flags=re.IGNORECASE)
     for i in range(0, len(parts), 2):
         for term in rules:
-            parts[i] = re.sub(re.escape(term), "", parts[i], flags=re.I)
+            parts[i] = re.sub(re.escape(term), "", parts[i], flags=re.IGNORECASE)
     return [
         "\n\n".join(
             line
@@ -102,8 +102,8 @@ def batch_pending(db, mode, rid=0):
     return (
         db.execute(
             """
-        SELECT 1 FROM routes r LEFT JOIN settings s ON s.key='source:'||r.src
-        WHERE r.enabled AND (?=0 OR r.id=?)
+        SELECT 1 FROM effective r LEFT JOIN settings s ON s.key='source:'||r.src
+        WHERE r.enabled AND (?=0 OR r.root=?)
         AND (?=1 OR r.climit>0 OR coalesce(s.value,0)>0)
         AND (r.climit=0 OR r.converted<r.climit)
         AND (coalesce(s.value,0)=0 OR (SELECT sum(converted) FROM routes WHERE src=r.src)<s.value)
