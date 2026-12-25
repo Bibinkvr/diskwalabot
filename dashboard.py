@@ -49,6 +49,16 @@ def route_name(r):
     return f"#{r['id']}  {str(r['src_title'] or r['src'])[:18]} → {str(r['dst_title'] or r['dst'])[:18]}"
 
 
+def channel_link(peer_id, entity=None):
+    username = getattr(entity, "username", None) if entity is not None else None
+    if isinstance(username, str) and username:
+        return f"https://t.me/{username}"
+    text = str(peer_id)
+    if text.startswith("-100") and text[4:].isdigit():
+        return f"https://t.me/c/{text[4:]}/1"
+    return text
+
+
 def counts(db, rid=0):
     return (
         " · ".join(
@@ -393,6 +403,7 @@ class Dashboard(RoutePanel):
             "unpin",
             "switchsender",
             "wipe",
+            "resetroute",
             "delete",
             "routesclear",
             "statsreset",
@@ -610,8 +621,50 @@ class Dashboard(RoutePanel):
             r = self.route(rid)
             if not r["parent"]:
                 r = db.execute("SELECT * FROM effective WHERE id=?", (rid,)).fetchone()
+            src_entity = dst_entity = None
+            if op == "route" and online:
+                try:
+                    src_entity = await self.user.get_entity(r["src"])
+                except Exception:
+                    pass
+                try:
+                    dst_entity = await self.user.get_entity(r["dst"])
+                except Exception:
+                    pass
+                new_src = getattr(src_entity, "title", None)
+                new_dst = getattr(dst_entity, "title", None)
+                if (isinstance(new_src, str) and new_src) or (
+                    isinstance(new_dst, str) and new_dst
+                ):
+                    src_t = (
+                        new_src
+                        if isinstance(new_src, str) and new_src
+                        else r["src_title"]
+                    )
+                    dst_t = (
+                        new_dst
+                        if isinstance(new_dst, str) and new_dst
+                        else r["dst_title"]
+                    )
+                    with db:
+                        db.execute(
+                            "UPDATE routes SET src_title=?,dst_title=? WHERE id=?",
+                            (src_t, dst_t, rid),
+                        )
+                    r = self.route(rid)
+                    if not r["parent"]:
+                        r = db.execute(
+                            "SELECT * FROM effective WHERE id=?", (rid,)
+                        ).fetchone()
+            src_label = r["src_title"] or str(r["src"])
+            dst_label = r["dst_title"] or str(r["dst"])
             text = (
-                f"{route_name(r)}\n{r['src']} → {r['dst']}\n{counts(db, rid)}\n"
+                f"{route_name(r)}\n"
+                f"Source: {src_label}\n"
+                f"  {channel_link(r['src'], src_entity)}\n"
+                f"Destination: {dst_label}\n"
+                f"  {channel_link(r['dst'], dst_entity)}\n"
+                f"{counts(db, rid)}\n"
                 f"Today  C {r['converted']}/{r['climit'] or '∞'}  •  F {r['published']}/{r['flimit'] or '∞'}\n"
                 f"Schedule  {r['schedule']}  •  {r['hours'] or 'all day'}\n{r['error']}"
             )
@@ -693,7 +746,10 @@ class Dashboard(RoutePanel):
                         b("Route settings & sources", f"group {rid}"),
                         b("Fetch by link", f"fetchlink {rid}"),
                     ],
-                    [b("Disconnect", f"confirm delete {rid}")],
+                    [
+                        b("Reset route", f"confirm resetroute {rid}"),
+                        b("Disconnect", f"confirm delete {rid}"),
+                    ],
                 ],
                 "routes",
             )
@@ -1028,6 +1084,7 @@ class Dashboard(RoutePanel):
                     "scanall": "Queue eligible old posts for all active routes. Existing deliveries stay recorded. Paused routes are unchanged.",
                     "unpin": "The next enabled source becomes primary. The old source and its jobs become a paused route.",
                     "retry": "Check the destination first to avoid duplicate delivery.",
+                    "resetroute": "Reset all jobs on this route to ready and reset today's counters so they re-convert and send again.",
                     "delete": "Remove this route and all its job records.",
                     "statsreset": "Only reporting totals reset. Daily quotas remain.",
                     "clear": "Pending jobs will be skipped. Delivery records remain.",
@@ -1064,7 +1121,13 @@ class Dashboard(RoutePanel):
                     "UPDATE routes SET src_title=?,dst_title=?,error='' WHERE id=?",
                     (src.title, dst.title, rid),
                 )
-            return self.page(f"Connected • {src.title} → {dst.title}", [], back)
+            return self.page(
+                f"Connected • {src.title} → {dst.title}\n"
+                f"Source: {channel_link(r['src'], src)}\n"
+                f"Destination: {channel_link(r['dst'], dst)}",
+                [],
+                back,
+            )
         if op in (
             "history",
             "stop",
@@ -1167,8 +1230,19 @@ class Dashboard(RoutePanel):
                     rules["remove"] = []
                 put(db, f"format:{rid}", json.dumps(rules))
                 target = f"filters {rid}"
+            elif op == "resetroute":
+                db.execute("DELETE FROM seen_links WHERE route=?", (rid,))
+                db.execute(
+                    "UPDATE jobs SET state='ready',payload='',error='',retry_at=0,attempts=0,request_id=0,request_bot='',finished=0 WHERE route=?",
+                    (rid,),
+                )
+                db.execute(
+                    "UPDATE routes SET converted=0,published=0,error='' WHERE id=?",
+                    (rid,),
+                )
+                target = f"route {rid}"
             elif op in ("delete", "routesclear", "wipe", "clear", "statsreset"):
-                if not get(db, "paused") or get(db, "busy"):
+                if op != "delete" and (not get(db, "paused") or get(db, "busy")):
                     return self.page(
                         "Pause relay and wait for the current worker cycle to finish first.",
                         [],
@@ -1184,6 +1258,8 @@ class Dashboard(RoutePanel):
                         [],
                         f"group {rid}",
                     )
+                if op == "delete":
+                    target = "routes"
                 if op == "statsreset":
                     put(db, "since", time.time())
                 elif op == "clear":
@@ -1191,6 +1267,7 @@ class Dashboard(RoutePanel):
                         "UPDATE jobs SET state='skipped',payload='',retry_at=0 WHERE state IN ('ready','failed')"
                     )
                 else:
+                    db.execute("DELETE FROM seen_links WHERE ?=0 OR route=?", (rid, rid))
                     db.execute("DELETE FROM jobs WHERE ?=0 OR route=?", (rid, rid))
                     db.execute("DELETE FROM routes WHERE ?=0 OR id=?", (rid, rid))
                     if rid:

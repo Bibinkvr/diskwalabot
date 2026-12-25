@@ -273,3 +273,37 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(select_reply([photo(9, OUT)], 5, "tb", TB, source))
         with self.assertRaises(NoVerifiedReply):
             select_reply([photo(8, OUT), photo(9, OUT + "2")], 5, "dw", DW, source)
+
+    async def test_convert_reuses_existing_reply_without_resending(self):
+        self.client.get_entity.return_value = NS(bot=True)
+        self.client.get_messages.return_value = [msg(92, OUT, reply=91)]
+        original = msg(2)
+        result, _ = await convert(self.client, "dw", DW, original, request_id=91)
+        self.assertEqual(result, OUT)
+        self.client.forward_messages.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_convert_saves_sent_id(self):
+        self.client.get_entity.return_value = NS(bot=True)
+        self.client.forward_messages.return_value = NS(id=55)
+        self.client.get_messages.return_value = [msg(56, OUT, reply=55)]
+        seen = []
+        with patch("worker.asyncio.sleep", new=AsyncMock()):
+            result, _ = await convert(
+                self.client, "dw", DW, msg(2), on_sent=seen.append
+            )
+        self.assertEqual(result, OUT)
+        self.assertEqual(seen, [55])
+
+    async def test_convert_waits_for_existing_request_instead_of_resending(self):
+        self.client.get_entity.return_value = NS(bot=True)
+        self.client.get_messages.side_effect = [
+            [],
+            [msg(92, "still converting", reply=91)],
+            [msg(92, OUT, reply=91)],
+        ]
+        with patch("worker.asyncio.sleep", new=AsyncMock()):
+            result, _ = await convert(self.client, "tb", TB, request_id=91)
+        self.assertEqual(result, OUT)
+        self.client.forward_messages.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()

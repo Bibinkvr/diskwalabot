@@ -105,12 +105,13 @@ async def command(client, db, cmd, *, bot=None):
     if action == "/history":
         if not route["initialized"]:
             route = await initialize(client, db, route)
+        max_id = max(route["cursor"] or 0, await latest(client, route["src"]))
         if len(args) == 4:
             lo, hi = map(int, args[2:])
-            if not 1 <= lo <= hi <= route["cursor"]:
-                return f"Use inclusive IDs between 1 and {route['cursor']}."
+            if not 1 <= lo <= hi <= max_id:
+                return f"Use inclusive IDs between 1 and {max_id}."
         elif len(args) == 2:
-            lo, hi = 1, route["cursor"]
+            lo, hi = 1, max_id
         else:
             return "Choose ID range and enter the first and last IDs."
         with db:

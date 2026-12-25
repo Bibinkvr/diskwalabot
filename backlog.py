@@ -36,6 +36,8 @@ def migrate(db):
                 "attempts INTEGER DEFAULT 0",
                 "retry_at REAL DEFAULT 0",
                 "missing INTEGER DEFAULT 0",
+                "request_id INTEGER DEFAULT 0",
+                "request_bot TEXT DEFAULT ''",
             ],
         }.items():
             existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -51,6 +53,11 @@ def migrate(db):
                 "UPDATE routes SET climit=? WHERE climit=0", (DEFAULT_ROUTE_LIMIT,)
             )
             db.execute("PRAGMA user_version=1")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS seen_links(
+              route INTEGER, url_key TEXT, job INTEGER,
+              PRIMARY KEY(route, url_key))"""
+        )
         db.execute("INSERT OR IGNORE INTO settings VALUES('burst',0)")
 
 
@@ -81,6 +88,17 @@ async def initialize(client, db, route):
     return db.execute("SELECT * FROM routes WHERE id=?", (route["id"],)).fetchone()
 
 
+def format_eta(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"~{seconds}s"
+    mins, secs = divmod(seconds, 60)
+    if mins < 60:
+        return f"~{mins}m {secs}s" if secs else f"~{mins}m"
+    hours, mins = divmod(mins, 60)
+    return f"~{hours}h {mins}m" if mins else f"~{hours}h"
+
+
 def progress(db, r):
     span = r["hi"] - r["lo"] + 1
     covered = r["pos"] - r["lo"] + 1
@@ -93,17 +111,28 @@ def progress(db, r):
     counts = dict(rows)
     total = sum(counts.values())
     done = counts.get("done", 0)
+    queued = counts.get("ready", 0) + counts.get("failed", 0)
     deleted = db.execute(
         "SELECT count(*) FROM jobs WHERE route=? AND missing=1", (r["id"],)
     ).fetchone()[0]
     status = "paused" if r["paused"] else "active" if pct < 100 else "scanned"
     ratio = f"{100 * done // total}%" if total else "—"
-    return (
-        f"History #{r['id']} • {status} • scan {pct}% by ID\n"
-        f"IDs {r['lo']}–{r['hi']} • scanned {r['scanned']} • ignored {r['ignored']}\n"
-        f"Published {done}/{total} discovered ({ratio}) • missing across route {deleted}\n"
-        + " ".join(f"{k} {v}" for k, v in counts.items())
-    )
+    lines = [
+        f"History #{r['id']} • {status} • scan {pct}% by ID",
+        f"IDs {r['lo']}–{r['hi']} • scanned {r['scanned']} • ignored {r['ignored']}",
+        f"Published {done}/{total} discovered ({ratio}) • missing across route {deleted}",
+    ]
+    if not r["paused"] and pct < 100:
+        remaining = max(0, r["hi"] - r["pos"])
+        # Fast scan processes up to ~500 IDs per pass (~3s per pass including pacing).
+        scan_secs = max(3, ((remaining + 499) // 500) * 3)
+        lines.append(f"Scan ETA: {format_eta(scan_secs)} ({remaining} IDs left)")
+    schedule = str(r["schedule"] or "")
+    if queued and schedule.isdigit():
+        step = max(5, int(schedule))
+        lines.append(f"Queue ETA: {format_eta(queued * step)} ({queued} queued)")
+    lines.append(" ".join(f"{k} {v}" for k, v in counts.items()))
+    return "\n".join(lines)
 
 
 def mark_missing(db, job):

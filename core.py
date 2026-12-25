@@ -64,6 +64,12 @@ def links(messages):
     return found
 
 
+def url_key(url):
+    u = urlsplit(url)
+    host = (u.hostname or "").lower().removeprefix("www.")
+    return f"{host}{u.path.rstrip('/')}"
+
+
 def same_disk_file(a, b):
     if kind(a) != "dw" or kind(b) != "dw":
         return False
@@ -138,7 +144,7 @@ def choose(db, now, root=0, lane="any"):
     db.create_function("inside", 2, inside)
     return db.execute(
         """WITH usage AS (SELECT src, sum(converted) used FROM routes GROUP BY src), candidates AS (
-        SELECT j.id AS job,j.ids,j.history,j.attempts,j.payload,j.sequence,j.responses,r.*,coalesce(o.filled,0) AS filled,usage.used,coalesce(s.value,0) AS shared,
+        SELECT j.id AS job,j.ids,j.history,j.attempts,j.payload,j.sequence,j.responses,j.request_id,j.request_bot,r.*,coalesce(o.filled,0) AS filled,usage.used,coalesce(s.value,0) AS shared,
           ((r.flimit=0 OR r.published<r.flimit) AND
            (r.instant_f OR (r.due<=? AND inside(r.hours,?)))) AS deliver
           FROM effective r LEFT JOIN occupancy o ON o.root=r.root JOIN jobs j ON j.route=r.id
@@ -202,12 +208,35 @@ def ingest(
                     "INSERT OR IGNORE INTO jobs(route,tag,ids,history,state,error) VALUES(?,?,?,?, 'protected','Forwarding disabled')",
                     (route, tag, ",".join(str(m.id) for m in group), int(history)),
                 )
-            eligible = not protected and tag not in excluded and bool(links(group))
+            found = links(group)
+            eligible = not protected and tag not in excluded and bool(found)
             if eligible:
-                db.execute(
+                keys = sorted({url_key(u) for u in found})
+                existing_tag = db.execute(
+                    "SELECT id FROM jobs WHERE route=? AND tag=?", (route, tag)
+                ).fetchone()
+                if not existing_tag:
+                    seen_count = db.execute(
+                        "SELECT count(*) FROM seen_links WHERE route=? AND url_key IN ("
+                        + ",".join("?" for _ in keys)
+                        + ")",
+                        (route, *keys),
+                    ).fetchone()[0]
+                    if seen_count == len(keys):
+                        eligible = False
+            if eligible:
+                cur = db.execute(
                     "INSERT INTO jobs(route,tag,ids,history) VALUES(?,?,?,?) ON CONFLICT(route,tag) DO UPDATE SET state='ready',attempts=0 WHERE jobs.state='stopped' AND jobs.missing=0",
                     (route, tag, ",".join(str(m.id) for m in group), int(history)),
                 )
+                jid = cur.lastrowid or (
+                    existing_tag["id"] if existing_tag else 0
+                )
+                if jid:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO seen_links(route,url_key,job) VALUES(?,?,?)",
+                        [(route, k, jid) for k in keys],
+                    )
             if manual:
                 continue
             db.execute(

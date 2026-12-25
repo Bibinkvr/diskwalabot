@@ -61,7 +61,7 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
     async def test_large_restart_and_live_priority(self):
         self.client = Source(2505)
         await self.step()
-        self.client.posts[2506] = msg(2506)
+        self.client.posts[2506] = msg(2506, "https://diskwala.com/f/2506")
         self.db.close()
         self.db = database(self.path)
         for _ in range(26):
@@ -173,6 +173,13 @@ class Backlog(unittest.IsolatedAsyncioTestCase):
             ["done", "review", "ready", "ready", "ready"],
         )
         self.assertEqual(self.route()["cursor"], 5)
+
+    async def test_duplicate_url_skipped(self):
+        self.client = Source(2)
+        self.client.posts[3] = msg(3, "https://diskwala.com/app/source-1")
+        await self.step()
+        rows = list(self.db.execute("SELECT ids FROM jobs ORDER BY id"))
+        self.assertEqual([r[0] for r in rows], ["1", "2"])
 
 
 def unique_reply(client, provider, url, *args, **kwargs):

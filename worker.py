@@ -56,6 +56,19 @@ class SourceChanged(Exception):
     pass
 
 
+def rebuild_multi_caption(messages, urls, outputs):
+    source_text = "\n".join(m.raw_text or "" for m in messages if m.raw_text).strip()
+    residual = source_text
+    for old in urls:
+        residual = residual.replace(old, "")
+    if not residual.strip():
+        return outputs
+    rebuilt = source_text
+    for old, new in zip(urls, outputs):
+        rebuilt = rebuilt.replace(old, new)
+    return [rebuilt]
+
+
 def media_key(message):
     media = message.media
     if isinstance(media, types.MessageMediaPhoto):
@@ -70,7 +83,7 @@ def title(message):
         (
             " ".join(line.split())
             for line in (message.raw_text or "").splitlines()
-            if line.strip()
+            if sum(c.isalnum() for c in line) >= 6
         ),
         "",
     )
@@ -117,22 +130,73 @@ def pool(provider):
     return names
 
 
-async def convert(client, provider, url, original=None, *, name=None):
+def select_reply_multi(batch, sent_id, provider, urls, original):
+    key = media_key(original)
+    first = title(original)
+    old_set = set(urls)
+    for msg in batch:
+        if msg.out or msg.id <= sent_id:
+            continue
+        is_reply = msg.reply_to_msg_id == sent_id
+        is_media_match = (
+            not is_reply
+            and msg.reply_to_msg_id is None
+            and provider == "dw"
+            and key[1]
+            and sum(c.isalnum() for c in first) >= 6
+            and media_key(msg) == key
+            and title(msg) == first
+        )
+        if not is_reply and not is_media_match:
+            continue
+        found = links([msg])
+        converted = [u for u, p in found.items() if p == "dw" and u not in old_set]
+        if converted:
+            return converted, msg
+    return None
+
+
+def _timeout_for(provider):
+    if provider == "tb":
+        return int(os.getenv("TB_TIMEOUT", "600"))
+    return int(os.getenv("TIMEOUT", "300"))
+
+
+async def convert_post(
+    client, provider, urls, original, *, name=None, request_id=0, on_sent=None
+):
     bot = await client.get_entity(name or BOTS[provider])
     if not getattr(bot, "bot", False):
         raise ValueError("Invalid converter")
-    if original is not None:
-        sent = await client.forward_messages(bot, original)
-    else:
-        sent = await client.send_message(bot, url, parse_mode=None, link_preview=False)
-    deadline = time.monotonic() + int(os.getenv("TIMEOUT", "120"))
-    while time.monotonic() < deadline:
-        await asyncio.sleep(4)
-        # Fetch again to see edits to a progress message.
-        batch = await client.get_messages(bot, min_id=sent.id, limit=25)
+    if request_id:
+        existing = await client.get_messages(bot, min_id=request_id, limit=25)
         if any(
             not m.out
-            and m.reply_to_msg_id == sent.id
+            and m.reply_to_msg_id == request_id
+            and any(
+                x in (m.raw_text or "").lower()
+                for x in ("storage full", "storage is full", "storage limit reached")
+            )
+            and not links([m])
+            for m in existing
+        ):
+            raise StorageFull()
+        match = select_reply_multi(existing, request_id, provider, urls, original)
+        if match:
+            return match
+        sent_id = request_id
+    else:
+        sent = await client.forward_messages(bot, original)
+        sent_id = sent.id
+        if on_sent is not None:
+            on_sent(sent_id)
+    deadline = time.monotonic() + _timeout_for(provider)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(4)
+        batch = await client.get_messages(bot, min_id=sent_id, limit=25)
+        if any(
+            not m.out
+            and m.reply_to_msg_id == sent_id
             and any(
                 x in (m.raw_text or "").lower()
                 for x in ("storage full", "storage is full", "storage limit reached")
@@ -141,7 +205,62 @@ async def convert(client, provider, url, original=None, *, name=None):
             for m in batch
         ):
             raise StorageFull()
-        match = select_reply(batch, sent.id, provider, url, original)
+        match = select_reply_multi(batch, sent_id, provider, urls, original)
+        if match:
+            return match
+    raise NoVerifiedReply()
+
+
+async def convert(
+    client, provider, url, original=None, *, name=None, request_id=0, on_sent=None
+):
+    bot = await client.get_entity(name or BOTS[provider])
+    if not getattr(bot, "bot", False):
+        raise ValueError("Invalid converter")
+    if request_id:
+        existing = await client.get_messages(bot, min_id=request_id, limit=25)
+        if any(
+            not m.out
+            and m.reply_to_msg_id == request_id
+            and any(
+                x in (m.raw_text or "").lower()
+                for x in ("storage full", "storage is full", "storage limit reached")
+            )
+            and not links([m])
+            for m in existing
+        ):
+            raise StorageFull()
+        match = select_reply(existing, request_id, provider, url, original)
+        if match:
+            return match
+        sent_id = request_id
+    else:
+        if original is not None:
+            sent = await client.forward_messages(bot, original)
+        else:
+            sent = await client.send_message(
+                bot, url, parse_mode=None, link_preview=False
+            )
+        sent_id = sent.id
+        if on_sent is not None:
+            on_sent(sent_id)
+    deadline = time.monotonic() + _timeout_for(provider)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(4)
+        # Fetch again to see edits to a progress message.
+        batch = await client.get_messages(bot, min_id=sent_id, limit=25)
+        if any(
+            not m.out
+            and m.reply_to_msg_id == sent_id
+            and any(
+                x in (m.raw_text or "").lower()
+                for x in ("storage full", "storage is full", "storage limit reached")
+            )
+            and not links([m])
+            for m in batch
+        ):
+            raise StorageFull()
+        match = select_reply(batch, sent_id, provider, url, original)
         if match:
             result, primary = match
             # Accept only matched replies and their album siblings, never adjacent ads.
@@ -149,28 +268,28 @@ async def convert(client, provider, url, original=None, *, name=None):
             if group:
                 # Give the remaining album messages a chance to arrive.
                 await asyncio.sleep(1)
-                batch = await client.get_messages(bot, min_id=sent.id, limit=25)
-                updated = select_reply(batch, sent.id, provider, url, original)
+                batch = await client.get_messages(bot, min_id=sent_id, limit=25)
+                updated = select_reply(batch, sent_id, provider, url, original)
                 if not updated or updated[0] != result or updated[1].id != primary.id:
                     raise NoVerifiedReply()
                 primary = updated[1]
                 match = updated
             bundle = []
             for m in sorted(batch, key=lambda x: x.id):
-                if m.out or m.id <= sent.id:
+                if m.out or m.id <= sent_id:
                     continue
                 same_album = (
                     group
                     and m.grouped_id == group
-                    and m.reply_to_msg_id in (None, sent.id)
+                    and m.reply_to_msg_id in (None, sent_id)
                 )
-                direct = m.reply_to_msg_id == sent.id
+                direct = m.reply_to_msg_id == sent_id
                 if m.id != primary.id and not (same_album or direct):
                     continue
                 if (
                     m.id != primary.id
                     and (m.raw_text or m.buttons or m.entities)
-                    and accepted(m, sent.id, url) != result
+                    and accepted(m, sent_id, url) != result
                 ):
                     continue
                 if m.id == primary.id or isinstance(
@@ -193,42 +312,55 @@ async def scan(client, db, route):
             continue
         cursor = route["pos"] if history else route["cursor"]
         end = route["hi"] if history else None
-        batch = [
-            m
-            async for m in client.iter_messages(
-                route["src"],
-                min_id=cursor,
-                max_id=end + 1 if history else 0,
-                reverse=True,
-                limit=100,
+        # Drain up to 5 batches (500 messages) per pass for fast 2k+ history scans.
+        max_batches = 5 if history else 1
+        for pass_idx in range(max_batches):
+            batch = [
+                m
+                async for m in client.iter_messages(
+                    route["src"],
+                    min_id=cursor,
+                    max_id=end + 1 if history else 0,
+                    reverse=True,
+                    limit=100,
+                )
+            ]
+            excluded = set()
+            # Never send a partial album at a user-selected range boundary.
+            if batch and history:
+                for edge, neighbor in ((batch[0], route["lo"] - 1), (batch[-1], end + 1)):
+                    if edge.grouped_id and neighbor > 0 and abs(edge.id - neighbor) == 1:
+                        other = await client.get_messages(route["src"], ids=neighbor)
+                        if other and other.grouped_id == edge.grouped_id:
+                            excluded.add(f"a{edge.grouped_id}")
+            current = db.execute(
+                "SELECT * FROM routes WHERE id=?", (route["id"],)
+            ).fetchone()
+            if not current["enabled"] or (
+                history
+                and (current["paused"] or current["generation"] != route["generation"])
+            ):
+                return
+            ingest(
+                db,
+                route["id"],
+                batch,
+                time.time(),
+                len(batch) == 100,
+                history=history,
+                end=end,
+                excluded=excluded,
             )
-        ]
-        excluded = set()
-        # Never send a partial album at a user-selected range boundary.
-        if batch and history:
-            for edge, neighbor in ((batch[0], route["lo"] - 1), (batch[-1], end + 1)):
-                if edge.grouped_id and neighbor > 0 and abs(edge.id - neighbor) == 1:
-                    other = await client.get_messages(route["src"], ids=neighbor)
-                    if other and other.grouped_id == edge.grouped_id:
-                        excluded.add(f"a{edge.grouped_id}")
-        current = db.execute(
-            "SELECT * FROM routes WHERE id=?", (route["id"],)
-        ).fetchone()
-        if not current["enabled"] or (
-            history
-            and (current["paused"] or current["generation"] != route["generation"])
-        ):
-            return
-        ingest(
-            db,
-            route["id"],
-            batch,
-            time.time(),
-            len(batch) == 100,
-            history=history,
-            end=end,
-            excluded=excluded,
-        )
+            if not history or len(batch) < 100:
+                break
+            updated = db.execute(
+                "SELECT pos FROM routes WHERE id=?", (route["id"],)
+            ).fetchone()
+            if not updated or updated["pos"] <= cursor or updated["pos"] >= end:
+                break
+            cursor = updated["pos"]
+            if pass_idx + 1 < max_batches:
+                await asyncio.sleep(0.3)
     with db:
         db.execute("UPDATE routes SET error='' WHERE id=?", (route["id"],))
 
@@ -258,7 +390,15 @@ async def publish(client, db, job, publisher, prepare_only=False):
     if not urls:
         raise SourceChanged()
     outputs = []
-    forward = os.getenv("FORWARD_POST", "1") == "1" and len(messages) == len(urls) == 1
+    forward_enabled = os.getenv("FORWARD_POST", "1") == "1"
+    providers = set(urls.values())
+    forward = forward_enabled and len(messages) == len(urls) == 1
+    forward_multi = (
+        forward_enabled
+        and len(messages) == 1
+        and len(urls) > 1
+        and len(providers) == 1
+    )
     reply = None
     pairs = []
     refs = []
@@ -301,14 +441,34 @@ async def publish(client, db, job, publisher, prepare_only=False):
             if blocked(db):
                 return
             entries = names(db, provider, pool(provider))
+            single_url = len(urls) == 1
+            saved_req_id = job["request_id"] if single_url and "request_id" in job.keys() else 0
+            saved_req_bot = job["request_bot"] if single_url and "request_bot" in job.keys() else ""
             for attempt in range(len(entries)):
+                if attempt == 0 and saved_req_id and saved_req_bot in entries:
+                    bot_name = saved_req_bot
+                else:
+                    bot_name = rotate(db, provider, entries)
+                kwargs = {"name": bot_name}
+                if single_url:
+                    if saved_req_id and saved_req_bot == bot_name:
+                        kwargs["request_id"] = saved_req_id
+
+                    def _save_req(sent_id, _bot=bot_name):
+                        with db:
+                            db.execute(
+                                "UPDATE jobs SET request_id=?,request_bot=? WHERE id=?",
+                                (sent_id, _bot, job["job"]),
+                            )
+
+                    kwargs["on_sent"] = _save_req
                 try:
                     result, reply = await convert(
                         client,
                         provider,
                         url,
                         messages[0] if forward else None,
-                        name=rotate(db, provider, entries),
+                        **kwargs,
                     )
                     break
                 except (
@@ -438,7 +598,7 @@ async def publish(client, db, job, publisher, prepare_only=False):
             seq = get(db, "sequence") + 1
             put(db, "sequence", seq)
             if not db.execute(
-                "UPDATE jobs SET sequence=?,responses=?,payload=?,state='ready',error='',retry_at=0 WHERE id=? AND state IN ('ready','failed')",
+                "UPDATE jobs SET sequence=?,responses=?,payload=?,state='ready',error='',retry_at=0,request_id=0,request_bot='' WHERE id=? AND state IN ('ready','failed')",
                 (seq, json.dumps(refs), data, job["job"]),
             ).rowcount:
                 return
@@ -625,7 +785,14 @@ async def run(client, db, publisher):
             finally:
                 with db:
                     put(db, "busy", max(0, get(db, "busy") - 1))
-            await asyncio.sleep({"scan": 30, "fill": 5, "send": 5}[lane])
+            if lane == "scan":
+                pending = db.execute(
+                    "SELECT 1 FROM effective WHERE enabled AND root=? AND paused=0 AND pos<hi LIMIT 1",
+                    (root,),
+                ).fetchone()
+                await asyncio.sleep(2 if pending else 30)
+            else:
+                await asyncio.sleep(5)
 
     try:
         while True:
