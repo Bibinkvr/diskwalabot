@@ -5,7 +5,7 @@ from contextlib import suppress
 from io import BytesIO
 
 import qrcode
-from telethon.errors import RPCError, SessionPasswordNeededError
+from telethon.errors import AuthRestartError, RPCError, SessionPasswordNeededError
 
 
 async def check_owner(client, owner, *, fresh=False):
@@ -17,7 +17,14 @@ async def check_owner(client, owner, *, fresh=False):
 
 
 async def connect_qr(client, dashboard, owner, password_prompt=None):
-    challenge = await client.qr_login()
+    for attempt in range(2):
+        try:
+            challenge = await client.qr_login()
+            break
+        except AuthRestartError:
+            if attempt == 1:
+                raise
+            await asyncio.sleep(1)
     picture = BytesIO()
     picture.name = "device.png"
     qrcode.make(challenge.url).save(picture, format="PNG")
