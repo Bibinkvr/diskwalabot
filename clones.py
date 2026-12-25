@@ -57,7 +57,13 @@ class Clones:
             for n in self.profiles()
         )
 
-    def create_user_clone(self, owner_id, bot_token, api_id, api_hash):
+    def get_bot_username(self, name):
+        env_path = self.root / name / ".env"
+        if not env_path.is_file():
+            return ""
+        return (dotenv_values(env_path, interpolate=False).get("BOT_USERNAME") or "").strip()
+
+    def create_user_clone(self, owner_id, bot_token, api_id, api_hash, *, bot_username=""):
         if not TOKEN_RE.fullmatch(bot_token):
             raise ValueError("Invalid bot token format")
         name = f"u_{int(owner_id)}"
@@ -69,6 +75,7 @@ class Clones:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         lines = [
             f"BOT_TOKEN={bot_token}",
+            f"BOT_USERNAME={bot_username}",
             f"OWNER_ID={int(owner_id)}",
             f"API_ID={int(api_id)}",
             f"API_HASH={api_hash}",

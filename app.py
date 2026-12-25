@@ -292,7 +292,18 @@ async def main():
                             parse_mode=None,
                         )
                         return
-                    if len(clones.profiles()) >= clones.max_clones() and f"u_{uid}" not in clones.profiles():
+                    name = f"u_{uid}"
+                    if name in clones.profiles():
+                        bot_u = clones.get_bot_username(name)
+                        label = f"@{bot_u}" if bot_u else name
+                        await e.edit(
+                            f"You already have a connected bot ({label}).\n"
+                            "One account can connect only one clone bot. Disconnect it first.",
+                            buttons=[[Button.inline(f"🔌 Disconnect {label}", "selfbot_disconnect")]],
+                            parse_mode=None,
+                        )
+                        return
+                    if len(clones.profiles()) >= clones.max_clones():
                         await e.edit(
                             "Sorry, the maximum number of bot clones is currently reached.",
                             parse_mode=None,
@@ -323,8 +334,10 @@ async def main():
                             parse_mode=None,
                         )
                         return
+                    bot_u = clones.get_bot_username(name)
+                    label = f"@{bot_u}" if bot_u else name
                     await e.edit(
-                        "Disconnect and stop your cloned bot?\n"
+                        f"Disconnect and stop {label}?\n"
                         "Your data folder stays saved on the server.",
                         buttons=[
                             [
@@ -362,11 +375,12 @@ async def main():
                     awaiting_bot.pop(uid, None)
                     name = f"u_{uid}"
                     if name in clones.profiles():
+                        bot_u = clones.get_bot_username(name)
+                        label = f"@{bot_u}" if bot_u else name
                         btns = [
-                            [Button.inline("🔌 Disconnect my bot", "selfbot_disconnect")],
-                            [Button.inline("＋ Replace bot token", "selfbot_start")],
+                            [Button.inline(f"🔌 Disconnect {label}", "selfbot_disconnect")],
                         ]
-                        msg_text = "Your cloned bot is connected."
+                        msg_text = f"Your cloned bot ({label}) is connected."
                     else:
                         btns = [[Button.inline("＋ Connect my bot", "selfbot_start")]]
                         msg_text = "Cancelled."
@@ -491,11 +505,13 @@ async def main():
                 if name in clones.profiles():
                     proc = clones.children.get(name)
                     state = "running" if proc and proc.returncode is None else "stopped"
+                    bot_u = clones.get_bot_username(name)
+                    label = f"@{bot_u}" if bot_u else name
                     await e.respond(
-                        f"Your cloned bot ({name}) is connected • {state}.",
+                        f"Your cloned bot ({label}) is connected • {state}.\n"
+                        "One account can connect only one clone bot.",
                         buttons=[
-                            [Button.inline("🔌 Disconnect my bot", "selfbot_disconnect")],
-                            [Button.inline("＋ Replace bot token", "selfbot_start")],
+                            [Button.inline(f"🔌 Disconnect {label}", "selfbot_disconnect")],
                         ],
                         parse_mode=None,
                     )
@@ -534,8 +550,15 @@ async def main():
                     )
                 return
             try:
+                old_name = f"u_{req['owner_id']}"
+                if old_name in clones.children:
+                    await clones.stop(old_name)
                 name = clones.create_user_clone(
-                    req["owner_id"], req["token"], API[0], API[1]
+                    req["owner_id"],
+                    req["token"],
+                    API[0],
+                    API[1],
+                    bot_username=req["bot_username"],
                 )
                 await clones.launch(name)
             except Exception as exc:
