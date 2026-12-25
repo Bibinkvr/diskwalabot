@@ -314,14 +314,63 @@ async def main():
                         buttons=[[Button.inline("Cancel", "selfbot_cancel")]],
                         parse_mode=None,
                     )
-                elif data == "selfbot_cancel":
+                elif data == "selfbot_disconnect":
+                    name = f"u_{uid}"
+                    if name not in clones.profiles():
+                        await e.edit(
+                            "No connected cloned bot found for your account.",
+                            buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                            parse_mode=None,
+                        )
+                        return
+                    await e.edit(
+                        "Disconnect and stop your cloned bot?\n"
+                        "Your data folder stays saved on the server.",
+                        buttons=[
+                            [
+                                Button.inline("✅ Confirm disconnect", "selfbot_disconnect_yes"),
+                                Button.inline("Cancel", "selfbot_cancel"),
+                            ]
+                        ],
+                        parse_mode=None,
+                    )
+                elif data == "selfbot_disconnect_yes":
+                    name = f"u_{uid}"
                     awaiting_pin.pop(uid, None)
                     awaiting_bot.pop(uid, None)
+                    if name not in clones.profiles():
+                        await e.edit(
+                            "No connected cloned bot found.",
+                            buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                            parse_mode=None,
+                        )
+                        return
+                    await clones.archive(name)
                     await e.edit(
-                        "Cancelled.",
+                        "Your cloned bot has been disconnected and stopped.",
                         buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
                         parse_mode=None,
                     )
+                    with suppress(RPCError):
+                        await admin.send_message(
+                            OWNER,
+                            f"User {uid} disconnected their cloned bot ({name}).",
+                            parse_mode=None,
+                        )
+                elif data == "selfbot_cancel":
+                    awaiting_pin.pop(uid, None)
+                    awaiting_bot.pop(uid, None)
+                    name = f"u_{uid}"
+                    if name in clones.profiles():
+                        btns = [
+                            [Button.inline("🔌 Disconnect my bot", "selfbot_disconnect")],
+                            [Button.inline("＋ Replace bot token", "selfbot_start")],
+                        ]
+                        msg_text = "Your cloned bot is connected."
+                    else:
+                        btns = [[Button.inline("＋ Connect my bot", "selfbot_start")]]
+                        msg_text = "Cancelled."
+                    await e.edit(msg_text, buttons=btns, parse_mode=None)
                 return
             text_in = (e.raw_text or "").strip()
             if uid in awaiting_pin:
@@ -438,12 +487,25 @@ async def main():
                 )
                 return
             if text_in.startswith(("/start", "/connect")):
-                await e.respond(
-                    "Welcome to DiskWala Relay.\n"
-                    "Create your own bot with @BotFather and connect it here to log in privately.",
-                    buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
-                    parse_mode=None,
-                )
+                name = f"u_{uid}"
+                if name in clones.profiles():
+                    proc = clones.children.get(name)
+                    state = "running" if proc and proc.returncode is None else "stopped"
+                    await e.respond(
+                        f"Your cloned bot ({name}) is connected • {state}.",
+                        buttons=[
+                            [Button.inline("🔌 Disconnect my bot", "selfbot_disconnect")],
+                            [Button.inline("＋ Replace bot token", "selfbot_start")],
+                        ],
+                        parse_mode=None,
+                    )
+                else:
+                    await e.respond(
+                        "Welcome to DiskWala Relay.\n"
+                        "Create your own bot with @BotFather and connect it here to log in privately.",
+                        buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                        parse_mode=None,
+                    )
             return
         if callback:
             with suppress(RPCError):
