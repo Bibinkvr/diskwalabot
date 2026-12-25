@@ -7,7 +7,24 @@ import sys
 from pathlib import Path
 
 from dotenv import dotenv_values
-from telethon import Button
+from telethon import Button, TelegramClient
+from telethon.sessions import MemorySession
+
+TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{30,}$")
+
+
+async def validate_bot_token(token, api_id, api_hash):
+    if not TOKEN_RE.fullmatch(token):
+        raise ValueError("Invalid bot token format")
+    tmp = TelegramClient(MemorySession(), api_id, api_hash)
+    try:
+        await tmp.start(bot_token=token)
+        me = await tmp.get_me()
+        if not me or not getattr(me, "bot", False):
+            raise ValueError("Token does not belong to a bot")
+        return me.username or str(me.id)
+    finally:
+        await tmp.disconnect()
 
 
 class Clones:
@@ -24,6 +41,46 @@ class Clones:
             and not p.is_symlink()
             and (p / ".env").is_file()
         )
+
+    def max_clones(self):
+        return max(1, int(os.getenv("MAX_CLONES", "25")))
+
+    def token_in_use(self, token, *, ignore_name=None):
+        if token == os.getenv("BOT_TOKEN"):
+            return True
+        return any(
+            n != ignore_name
+            and dotenv_values(self.root / n / ".env", interpolate=False).get(
+                "BOT_TOKEN"
+            )
+            == token
+            for n in self.profiles()
+        )
+
+    def create_user_clone(self, owner_id, bot_token, api_id, api_hash):
+        if not TOKEN_RE.fullmatch(bot_token):
+            raise ValueError("Invalid bot token format")
+        name = f"u_{int(owner_id)}"
+        if name not in self.profiles() and len(self.profiles()) >= self.max_clones():
+            raise ValueError("Clone limit reached")
+        if self.token_in_use(bot_token, ignore_name=name):
+            raise ValueError("Bot token is already in use")
+        directory = self.root / name
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lines = [
+            f"BOT_TOKEN={bot_token}",
+            f"OWNER_ID={int(owner_id)}",
+            f"API_ID={int(api_id)}",
+            f"API_HASH={api_hash}",
+            "LOGIN_UI=terminal",
+            f"TIMEZONE={os.getenv('TIMEZONE', 'Asia/Kolkata')}",
+            f"TIMEOUT={os.getenv('TIMEOUT', '300')}",
+            f"TB_TIMEOUT={os.getenv('TB_TIMEOUT', '600')}",
+        ]
+        env_path = directory / ".env"
+        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        env_path.chmod(0o600)
+        return name
 
     def create(self, name):
         if not re.fullmatch("[a-zA-Z0-9_-]{1,32}", name) or len(self.profiles()) >= 25:

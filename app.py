@@ -1,5 +1,6 @@
 import asyncio
 import os
+import secrets
 import sys
 import time
 from contextlib import suppress
@@ -15,7 +16,7 @@ from backlog import initialize, latest, progress, start
 
 load_dotenv(Path.cwd() / ".env")
 from account import check_owner, connect_qr
-from clones import Clones
+from clones import Clones, TOKEN_RE, validate_bot_token
 from controls import DEFAULT_ROUTE_LIMIT, get, put
 from core import URL, database, kind, next_time
 from dashboard import Dashboard
@@ -247,13 +248,123 @@ async def main():
             except Exception:
                 return
 
+    awaiting_bot = {}
+    pending_clones = {}
+
     @admin.on(events.NewMessage(incoming=True))
     @admin.on(events.CallbackQuery())
     async def handle(e):
         nonlocal user, worker, refresh_task
-        if e.sender_id != OWNER or e.chat_id != OWNER:
-            return
         callback = isinstance(e, events.CallbackQuery.Event)
+        if e.sender_id != OWNER or e.chat_id != OWNER:
+            if clones is None or not getattr(e, "is_private", False):
+                return
+            uid = e.sender_id
+            if callback:
+                with suppress(RPCError):
+                    await e.answer()
+                data = e.data.decode()
+                if data == "selfbot_start":
+                    if len(clones.profiles()) >= clones.max_clones() and f"u_{uid}" not in clones.profiles():
+                        await e.edit(
+                            "Sorry, the maximum number of bot clones is currently reached.",
+                            parse_mode=None,
+                        )
+                        return
+                    awaiting_bot[uid] = time.monotonic() + 300
+                    await e.edit(
+                        "Create a bot with @BotFather, then send its BOT_TOKEN here.\n"
+                        "Your message will be deleted immediately.\n"
+                        "Send /cancel to abort.",
+                        buttons=[[Button.inline("Cancel", "selfbot_cancel")]],
+                        parse_mode=None,
+                    )
+                elif data == "selfbot_cancel":
+                    awaiting_bot.pop(uid, None)
+                    await e.edit(
+                        "Cancelled.",
+                        buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                        parse_mode=None,
+                    )
+                return
+            text_in = (e.raw_text or "").strip()
+            if uid in awaiting_bot:
+                if time.monotonic() > awaiting_bot[uid]:
+                    awaiting_bot.pop(uid, None)
+                    await e.respond("Request expired. Send /connect to try again.", parse_mode=None)
+                    return
+                if text_in.lower() in ("/cancel", "cancel"):
+                    awaiting_bot.pop(uid, None)
+                    await e.respond(
+                        "Cancelled.",
+                        buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                        parse_mode=None,
+                    )
+                    return
+                with suppress(RPCError, OSError):
+                    await e.delete()
+                if not TOKEN_RE.fullmatch(text_in):
+                    await e.respond(
+                        "Invalid BOT_TOKEN format. Copy the full token from @BotFather (or send /cancel).",
+                        parse_mode=None,
+                    )
+                    return
+                if clones.token_in_use(text_in, ignore_name=f"u_{uid}"):
+                    await e.respond(
+                        "That bot token is already connected. Send a different token or /cancel.",
+                        parse_mode=None,
+                    )
+                    return
+                try:
+                    bot_username = await validate_bot_token(text_in, API[0], API[1])
+                except Exception:
+                    await e.respond(
+                        "Could not verify that BOT_TOKEN with Telegram. Double-check it and try again.",
+                        parse_mode=None,
+                    )
+                    return
+                awaiting_bot.pop(uid, None)
+                req_id = secrets.token_hex(4)
+                sender = await e.get_sender()
+                label = (
+                    getattr(sender, "username", None)
+                    or getattr(sender, "first_name", None)
+                    or str(uid)
+                )
+                pending_clones[req_id] = {
+                    "owner_id": uid,
+                    "label": str(label)[:40],
+                    "bot_username": bot_username,
+                    "token": text_in,
+                    "expires": time.monotonic() + 3600,
+                }
+                await e.respond(
+                    f"Request submitted for @{bot_username}.\nWaiting for owner approval.",
+                    parse_mode=None,
+                )
+                await admin.send_message(
+                    OWNER,
+                    f"New bot clone request\n"
+                    f"User: {label} ({uid})\n"
+                    f"Bot: @{bot_username}\n"
+                    f"Slots: {len(clones.profiles())}/{clones.max_clones()}",
+                    buttons=[
+                        [
+                            Button.inline("✅ Approve", f"c_approve {req_id}"),
+                            Button.inline("❌ Reject", f"c_reject {req_id}"),
+                        ]
+                    ],
+                    parse_mode=None,
+                )
+                return
+            if text_in.startswith(("/start", "/connect")):
+                await e.respond(
+                    "Welcome to DiskWala Relay.\n"
+                    "Create your own bot with @BotFather and connect it here to log in privately.",
+                    buttons=[[Button.inline("＋ Connect my bot", "selfbot_start")]],
+                    parse_mode=None,
+                )
+            return
         if callback:
             with suppress(RPCError):
                 await e.answer()
@@ -262,6 +373,46 @@ async def main():
         if refresh_task:
             refresh_task.cancel()
             refresh_task = None
+        if callback and clones is not None and cmd.startswith(("c_approve ", "c_reject ")):
+            action, req_id = cmd.split(" ", 1)
+            req = pending_clones.pop(req_id, None)
+            if not req or time.monotonic() > req["expires"]:
+                await e.edit("This clone request has expired or was already handled.", parse_mode=None)
+                return
+            if action == "c_reject":
+                await e.edit(
+                    f"Rejected clone request for @{req['bot_username']} (user {req['owner_id']}).",
+                    parse_mode=None,
+                )
+                with suppress(RPCError):
+                    await admin.send_message(
+                        req["owner_id"],
+                        f"Your request to connect @{req['bot_username']} was declined.",
+                        parse_mode=None,
+                    )
+                return
+            try:
+                name = clones.create_user_clone(
+                    req["owner_id"], req["token"], API[0], API[1]
+                )
+                await clones.launch(name)
+            except Exception as exc:
+                await e.edit(
+                    f"Failed to launch @{req['bot_username']}: {type(exc).__name__}",
+                    parse_mode=None,
+                )
+                return
+            await e.edit(
+                f"Approved & launched @{req['bot_username']} ({name}) for user {req['owner_id']}.",
+                parse_mode=None,
+            )
+            with suppress(RPCError):
+                await admin.send_message(
+                    req["owner_id"],
+                    f"Approved! Open @{req['bot_username']}, send /start, and tap Connect account • QR to log in privately.",
+                    parse_mode=None,
+                )
+            return
         if lock.locked() and not (callback and cmd.startswith("field ")):
             await e.respond("Another action is running. Please wait.")
             return
