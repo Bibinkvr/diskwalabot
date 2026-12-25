@@ -462,6 +462,66 @@ async def publish(client, db, job, publisher, prepare_only=False):
                 ):
                     raise SourceChanged()
                 response_media.append(m.media)
+    elif forward_multi:
+        if blocked(db):
+            return
+        provider = next(iter(providers))
+        entries = names(db, provider, pool(provider))
+        saved_req_id = job["request_id"] if "request_id" in job.keys() else 0
+        saved_req_bot = job["request_bot"] if "request_bot" in job.keys() else ""
+        for attempt in range(len(entries)):
+            if attempt == 0 and saved_req_id and saved_req_bot in entries:
+                bot_name = saved_req_bot
+            else:
+                bot_name = rotate(db, provider, entries)
+
+            def _save_req_multi(sent_id, _bot=bot_name):
+                with db:
+                    db.execute(
+                        "UPDATE jobs SET request_id=?,request_bot=? WHERE id=?",
+                        (sent_id, _bot, job["job"]),
+                    )
+
+            try:
+                converted_list, reply = await convert_post(
+                    client,
+                    provider,
+                    list(urls),
+                    messages[0],
+                    name=bot_name,
+                    request_id=saved_req_id if saved_req_bot == bot_name else 0,
+                    on_sent=_save_req_multi,
+                )
+                url_list = list(urls)
+                if len(converted_list) == len(url_list):
+                    pairs = list(zip(url_list, converted_list))
+                else:
+                    pairs = list(zip(url_list[: len(converted_list)], converted_list))
+                if (
+                    reply is not None
+                    and isinstance(
+                        reply.media,
+                        (types.MessageMediaPhoto, types.MessageMediaDocument),
+                    )
+                    and not reply.noforwards
+                ):
+                    response_media.append(reply.media)
+                    refs.append(
+                        {
+                            "bot": bot_name,
+                            "media": [reply.id],
+                            "keys": {str(reply.id): list(media_key(reply))},
+                        }
+                    )
+                break
+            except (
+                ValueError,
+                errors.UserIsBlockedError,
+                errors.UsernameNotOccupiedError,
+                errors.UsernameInvalidError,
+            ):
+                if attempt + 1 == len(entries):
+                    raise
     else:
         seen = set()
         for url, provider in urls.items():
