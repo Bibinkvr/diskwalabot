@@ -506,9 +506,14 @@ async def publish(client, db, job, publisher, prepare_only=False):
                     and not reply.noforwards
                 ):
                     response_media.append(reply.media)
+                    bot_id = getattr(reply, "relay_bot", None)
+                    if not isinstance(bot_id, int):
+                        bot_ent = await client.get_entity(bot_name)
+                        bot_id = bot_ent.id
                     refs.append(
                         {
-                            "bot": bot_name,
+                            "bot": bot_id,
+                            "ids": [reply.id],
                             "media": [reply.id],
                             "keys": {str(reply.id): list(media_key(reply))},
                         }
